@@ -66,9 +66,10 @@ Commands:
   list-accounts        List accounts, status, and quota
   panel                Set the panel's username and password (random when left empty)
   panel-info           Show the panel's addresses and username
-  setup-server [user]  Open the dashboard and the proxy to the network: the dashboard
-                       login for user (a random one without it) and a random proxy
-                       login, each with a random password; print the logins
+  setup-server [user]  Open the proxy to the network (the dashboard stays on 127.0.0.1;
+                       EXPOSE_PANEL=1 opens it too): the dashboard login for user (a
+                       random one without it) and a random proxy login, each with a
+                       random password; print the logins
 
 Environment:
   BINARY=path          Install this prebuilt binary instead of building from the source tree
@@ -76,9 +77,9 @@ Environment:
   SERVICE_NAME, SERVICE_USER
 
 The dashboard is at http://<address>:10820/app/. It opens to other devices only
-with a login (panel, or setup-server, which install.sh runs on a
-new server); without one it answers this machine only, and an SSH tunnel
-(ssh -L 10820:127.0.0.1:10820 host) reaches it.
+with a login and a listen address other than 127.0.0.1 (a new server from
+install.sh keeps it on 127.0.0.1 unless EXPOSE_PANEL=1); otherwise an SSH
+tunnel (ssh -L 10820:127.0.0.1:10820 host) reaches it.
 EOF
 }
 
@@ -453,7 +454,11 @@ case "${1:-}" in
   list-accounts) need_root; run_as_service_user -list-accounts ;;
   panel) need_root; run_as_service_user -panel && systemctl restart "${SERVICE_NAME}.service" ;;
   panel-info) cmd_panel_info ;;
-  setup-server) need_root; run_as_service_user -setup-server "${2:--}" && systemctl restart "${SERVICE_NAME}.service" ;;
+  setup-server)
+    need_root
+    expose=()
+    [ "${EXPOSE_PANEL:-0}" != 1 ] || expose=(-expose-panel)
+    run_as_service_user -setup-server "${2:--}" ${expose[@]+"${expose[@]}"} && systemctl restart "${SERVICE_NAME}.service" ;;
   "")
     # On a terminal, the menu; otherwise (scripts, pipes) the help.
     if [ -t 0 ] && [ -t 1 ]; then menu; else usage; fi

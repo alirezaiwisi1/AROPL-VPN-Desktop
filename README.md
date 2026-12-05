@@ -108,7 +108,7 @@ For Linux servers, AROPL VPN has a **web panel** that opens in any browser and h
 
 <p align="center"><img src="docs/screenshots/web.webp" width="720" alt="Web panel"></p>
 
-- **Panel address:** `http://SERVER-IP:10820/app/`, with a username and password. The exact address is shown at the end of the install.
+- **Panel address:** the panel listens on the server itself (`127.0.0.1:10820`), with a username and password. Open it through an SSH tunnel, `ssh -L 10820:127.0.0.1:10820 user@SERVER-IP`, then `http://127.0.0.1:10820/app/`, or put an HTTPS reverse proxy in front of it. The install prints the exact command at the end. To open it to the network instead (plain HTTP), install with `EXPOSE_PANEL=1` (`curl -fsSL …/install.sh | EXPOSE_PANEL=1 bash`).
 - **Proxy:** SOCKS5 and HTTP on port `10810`, with a username and password of its own.
 
 ### ⌨️ Managing from the terminal
@@ -152,16 +152,16 @@ To install on an OpenWrt router, see the [OpenWrt guide](docs/OPENWRT.md).
 
 ## Docker
 
-The Linux core (the proxy and the web panel) is also a container image. A release tag `vX.Y.Z`, the same tag as the downloads above, publishes `ghcr.io/<owner>/<repository>:<version>`, plus the `v` form, the major and minor, and `latest`. The owner and repository are the GitHub repository that runs the workflow. The example uses the upstream name.
+The Linux core (the proxy and the web panel) is also a container image. A release tag `vX.Y.Z`, the same tag as the downloads above, publishes `ghcr.io/<owner>/<repository>:<version>` (lowercase, as Docker requires), plus the `v` form, the major and minor, and `latest`. The owner and repository are the GitHub repository that runs the workflow.
 
 ```bash
 docker run -d --name arman-vpn --restart unless-stopped \
-  -p 10820:10820 -p 127.0.0.1:10810:10810 \
+  -p 127.0.0.1:10820:10820 -p 127.0.0.1:10810:10810 \
   -v arman-vpn:/var/lib/arman-vpn \
-  ghcr.io/alirezaiwisi1/AROPL-VPN-Desktop:latest
+  ghcr.io/alirezaiwisi1/aropl-vpn-desktop:latest
 ```
 
-The first start prints a panel login and a proxy login. Accounts and settings stay in the `arman-vpn` volume. See the [Docker guide](docs/DOCKER.md).
+The first start prints a panel login and a proxy login. The panel is published on the host's `127.0.0.1` only: reach it through an SSH tunnel or an HTTPS reverse proxy. Accounts and settings stay in the `arman-vpn` volume. See the [Docker guide](docs/DOCKER.md).
 
 ## Known limitations
 

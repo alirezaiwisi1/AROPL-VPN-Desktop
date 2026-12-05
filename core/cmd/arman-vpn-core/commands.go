@@ -241,22 +241,22 @@ func runPanelLogin(paths service.DataPaths) error {
 	return nil
 }
 
-// runSetupServer opens a new server's dashboard and proxy to the network,
-// each behind a random password, and prints the logins as key=value lines
-// for install.sh.
-func runSetupServer(paths service.DataPaths, username string) error {
+// runSetupServer opens a new server's proxy to the network (and its
+// dashboard with exposePanel), each behind a random password, and prints
+// the logins as key=value lines for install.sh.
+func runSetupServer(paths service.DataPaths, username string, exposePanel bool) error {
 	cfg, _, err := config.Load(paths.Config)
 	if err != nil {
 		return err
 	}
-	login, err := service.SetupServer(&cfg, username)
+	login, err := service.SetupServer(&cfg, username, exposePanel)
 	if err != nil {
 		return err
 	}
 	if err := config.Save(paths.Config, cfg); err != nil {
 		return err
 	}
-	fmt.Printf("dashboard_username=%s\ndashboard_password=%s\ndashboard_port=%s\n", login.DashboardUsername, login.DashboardPassword, login.DashboardPort)
+	fmt.Printf("dashboard_username=%s\ndashboard_password=%s\ndashboard_port=%s\ndashboard_listen=%s\n", login.DashboardUsername, login.DashboardPassword, login.DashboardPort, cfg.Dashboard.Listen)
 	fmt.Printf("proxy_username=%s\nproxy_password=%s\nproxy_port=%s\n", login.ProxyUsername, login.ProxyPassword, login.ProxyPort)
 	return nil
 }

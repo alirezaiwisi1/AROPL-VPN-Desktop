@@ -597,7 +597,7 @@ func TestWithDelayKeepsTheRestOfTheTest(t *testing.T) {
 	}
 }
 
-// A session lasts as long as a browser keeps a cookie, survives a restart
+// A session lasts sessionLifetime, survives a restart
 // of the dashboard, and ends with a new password, a sign-out, or tampering.
 func TestDashboardSessionsLastAndEnd(t *testing.T) {
 	d := newTestDaemon(t)
@@ -615,8 +615,8 @@ func TestDashboardSessionsLastAndEnd(t *testing.T) {
 				c.cookie = cookie
 			}
 		}
-		if c.cookie == nil || c.cookie.MaxAge < 399*24*3600 {
-			t.Fatalf("expected a 400-day session cookie, got %+v", c.cookie)
+		if c.cookie == nil || c.cookie.MaxAge != int(sessionLifetime/time.Second) {
+			t.Fatalf("expected a %v session cookie, got %+v", sessionLifetime, c.cookie)
 		}
 	}
 	status := func(c *dashboardClient) int { return c.do(http.MethodGet, "/api/status", nil).Code }
@@ -761,9 +761,11 @@ func TestSignInProxyOnlyForTheApp(t *testing.T) {
 	}
 }
 
-// While one password is being checked (and its wrong-password delay runs),
-// a second login is refused, so the delay holds against parallel guesses.
-func TestDashboardLoginChecksOneAtATime(t *testing.T) {
+// Wrong logins from one address make that address wait; the owner on
+// another address still signs in, and a later sign-out survives a restart.
+func TestDashboardLoginBackoffIsPerAddress(t *testing.T) {
+	failedLoginDelay = 0
+	t.Cleanup(func() { failedLoginDelay = time.Second })
 	d := newTestDaemon(t)
 	cfg := d.config()
 	cfg.Dashboard.Username = "admin"
@@ -771,15 +773,45 @@ func TestDashboardLoginChecksOneAtATime(t *testing.T) {
 	if _, err := d.updateSettings(cfg, &password); err != nil {
 		t.Fatal(err)
 	}
-	s := newDashboardServer(d)
-	c := &dashboardClient{t: t, handler: s.handler(), host: "vpn.lan:10820"}
-	s.checking.Lock() // another login is being checked
-	if code := c.do(http.MethodPost, "/api/session", map[string]string{"username": "admin", "password": password}).Code; code != http.StatusTooManyRequests {
-		t.Fatalf("expected a login during another check to be refused, got %d", code)
+	h := newDashboardServer(d).handler()
+	login := func(remote, pass string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]string{"username": "admin", "password": pass})
+		req := httptest.NewRequest(http.MethodPost, "/api/session", bytes.NewReader(body))
+		req.Host, req.RemoteAddr = "vpn.lan:10820", remote
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
 	}
-	s.checking.Unlock()
-	if code := c.do(http.MethodPost, "/api/session", map[string]string{"username": "admin", "password": password}).Code; code != http.StatusOK {
-		t.Fatalf("expected the login to work afterwards, got %d", code)
+	for i := 0; i < maxLoginFailures; i++ {
+		if code := login("203.0.113.9:4000", "wrong").Code; code != http.StatusUnauthorized {
+			t.Fatalf("wrong login %d: %d", i, code)
+		}
+	}
+	if rec := login("203.0.113.9:4001", password); rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("after %d wrong logins the address must wait, got %d", maxLoginFailures, rec.Code)
+	}
+	rec := login("192.0.2.7:5000", password)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("another address must still sign in, got %d %s", rec.Code, rec.Body)
+	}
+
+	c := &dashboardClient{t: t, handler: h, host: "vpn.lan:10820"}
+	for _, cookie := range rec.Result().Cookies() {
+		if cookie.Name == sessionCookieName {
+			c.cookie = cookie
+		}
+	}
+	if code := c.do(http.MethodDelete, "/api/session", nil).Code; code != http.StatusOK {
+		t.Fatalf("sign-out: %d", code)
+	}
+	key, err := loadSessionKey(d.paths.SessionKey) // what a restart reads
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.sessionKey.Store(&key)
+	if code := c.do(http.MethodGet, "/api/status", nil).Code; code != http.StatusUnauthorized {
+		t.Fatalf("a signed-out cookie must stay dead after a restart, got %d", code)
 	}
 }
 

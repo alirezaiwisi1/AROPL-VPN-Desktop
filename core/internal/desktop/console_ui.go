@@ -709,7 +709,7 @@ func (ui *consoleUI) submitLoginText(text string) {
 		ui.loginStep = loginChoose
 		ui.mu.Unlock()
 	case step == loginUsername:
-		if _, _, err := service.PanelLogin(text, "placeholder"); err != nil {
+		if _, _, err := service.PanelLogin(text, "placeholder-password"); err != nil {
 			ui.setMessage("A username has at most 64 characters, without spaces or ':'", ansiYellow)
 			return
 		}
@@ -719,7 +719,7 @@ func (ui *consoleUI) submitLoginText(text string) {
 		ui.mu.Unlock()
 	default:
 		if _, _, err := service.PanelLogin(username, text); err != nil || text == "" {
-			ui.setMessage("The password needs at least 6 characters", ansiYellow)
+			ui.setMessage("The password needs at least 12 characters", ansiYellow)
 			return
 		}
 		ui.mu.Lock()
@@ -998,7 +998,7 @@ func (ui *consoleUI) resetLoginScreen(width, height int) []string {
 		lines = append(lines, "", menuLine(0, "Back"))
 	case ui.loginStep != loginChoose:
 		lines = append(lines,
-			"  Type the username, then the password (at least 6 characters).",
+			"  Type the username, then the password (at least 12 characters).",
 			ansiGrey+"  Esc goes back."+ansiReset)
 		if ui.loginStep == loginPassword {
 			lines = append(lines, "", "    "+ansiGrey+padRight("Username", 10)+ansiReset+ansiBold+ui.loginUser+ansiReset)

@@ -105,7 +105,7 @@ curl -fsSL https://raw.githubusercontent.com/alirezaiwisi1/AROPL-VPN-Desktop/mai
 
 <p align="center"><img src="../screenshots/web.webp" width="720" alt="Web panel"></p>
 
-- **آدرس پنل:** `http://SERVER-IP:10820/app/`&lrm;، با نام کاربری و رمز. آدرس دقیق در پایان نصب نمایش داده می‌شود.
+- **آدرس پنل:** پنل فقط روی خود سرور (`127.0.0.1:10820`&lrm;) و با نام کاربری و رمز باز است. با تونل SSH بازش کنید: `ssh -L 10820:127.0.0.1:10820 user@SERVER-IP`&lrm; و بعد `http://127.0.0.1:10820/app/`&lrm;، یا یک reverse proxy با HTTPS جلویش بگذارید. دستور دقیق در پایان نصب نمایش داده می‌شود. برای باز کردن پنل روی شبکه (HTTP ساده) با `EXPOSE_PANEL=1` نصب کنید.
 - **پروکسی:** SOCKS5 و HTTP روی پورت `10810`، با نام کاربری و رمز جدا.
 
 ### ⌨️ مدیریت از ترمینال

@@ -99,7 +99,7 @@ curl -fsSL https://raw.githubusercontent.com/alirezaiwisi1/AROPL-VPN-Desktop/mai
 
 <p align="center"><img src="../screenshots/web.webp" width="720" alt="Web panel"></p>
 
-- **面板地址：** `http://SERVER-IP:10820/app/`，需要用户名和密码。安装结束时会显示确切地址。
+- **面板地址：** 面板只在服务器本机监听（`127.0.0.1:10820`），需要用户名和密码。通过 SSH 隧道打开：`ssh -L 10820:127.0.0.1:10820 user@SERVER-IP`，然后访问 `http://127.0.0.1:10820/app/`；或在前面放一个 HTTPS 反向代理。安装结束时会显示确切命令。要把面板开放到网络（明文 HTTP），用 `EXPOSE_PANEL=1` 安装。
 - **代理：** 端口 `10810` 上的 SOCKS5 和 HTTP，使用单独的用户名和密码。
 
 ### ⌨️ 在终端中管理
