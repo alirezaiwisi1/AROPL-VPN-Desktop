@@ -123,8 +123,8 @@ type Daemon struct {
 	// warpProvision registers WARP's identity ahead of time
 	// (warp_provision.go).
 	warpProvision warpProvision
-	// sessionKey signs the dashboard's session cookies.
-	sessionKey []byte
+	// sessionKey signs the dashboard's session cookies; a sign-out replaces it.
+	sessionKey atomic.Pointer[[]byte]
 	// autoTesting is set while an automatic connection test runs.
 	autoTesting atomic.Bool
 	// tokenOnly makes the API answer only the local token or a signed-in
@@ -282,7 +282,6 @@ func NewDaemon(paths DataPaths, forceVerbose bool) (*Daemon, error) {
 	}
 	d := &Daemon{
 		paths:        paths,
-		sessionKey:   sessionKey,
 		notices:      &proxy.Notices{},
 		conns:        &proxy.Connections{},
 		usage:        newUsageRecorder(paths.Usage),
@@ -298,6 +297,7 @@ func NewDaemon(paths DataPaths, forceVerbose bool) (*Daemon, error) {
 		cfg:          cfg,
 		state:        engineState{Phase: PhaseStarting, Message: "Starting", Since: time.Now()},
 	}
+	d.sessionKey.Store(&sessionKey)
 	d.signins = newSignInRegistry(d)
 	d.loadSavedLocations()
 	loadEdges(paths.Edges)

@@ -50,7 +50,8 @@ func main() {
 	listAccounts := flag.Bool("list-accounts", false, "List the accounts with status and quota, then exit")
 	status := flag.Bool("status", false, "Print the running service's proxy state, account, and data left in a few lines, then exit")
 	setLogin := flag.Bool("panel", false, "Set the panel username and password on the terminal (a random one for each left empty), then exit")
-	setupServer := flag.String("setup-server", "", "Open the dashboard and the proxy to the network (the dashboard login for USERNAME, \"-\" for a random one, and a random proxy login, each with a random password), print the logins, then exit (install.sh runs it on a new server)")
+	setupServer := flag.String("setup-server", "", "Open the proxy to the network and give the dashboard (on 127.0.0.1) and the proxy each a login (the dashboard login for USERNAME, \"-\" for a random one, and a random proxy login, each with a random password), print the logins, then exit (install.sh runs it on a new server)")
+	exposePanel := flag.Bool("expose-panel", false, "With -setup-server: open the dashboard to the network too (0.0.0.0, plain HTTP: prefer an SSH tunnel or an HTTPS reverse proxy)")
 	tray := flag.Bool("tray", false, "Show the tray icon; runs the service in-process unless one is already running")
 	app := flag.Bool("app", false, "Run the service for the desktop app (no tray icon or status screen); stops when standard input ends")
 	applyUpdate := flag.Bool("update", false, "Install the desktop app's downloaded update (the app's core starts a copy of itself with it; the log goes to the log file)")
@@ -82,6 +83,7 @@ func main() {
 		status:       *status,
 		setLogin:     *setLogin,
 		setupServer:  *setupServer,
+		exposePanel:  *exposePanel,
 		tray:         *tray,
 		app:          *app,
 		update:       *applyUpdate,
@@ -106,6 +108,7 @@ type commandOptions struct {
 	status       bool
 	setLogin     bool
 	setupServer  string
+	exposePanel  bool
 	tray         bool
 	app          bool
 	update       bool
@@ -142,7 +145,7 @@ func runCommand(opts commandOptions) error {
 	case opts.setLogin:
 		return runPanelLogin(paths)
 	case opts.setupServer != "":
-		return runSetupServer(paths, opts.setupServer)
+		return runSetupServer(paths, opts.setupServer, opts.exposePanel)
 	case opts.update:
 		// A copy of the core, started apart by the app's core: no console,
 		// and nobody reads its output.

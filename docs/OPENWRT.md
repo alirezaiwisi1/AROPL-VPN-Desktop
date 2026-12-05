@@ -58,10 +58,10 @@ The file window does not open? Install `openssh-sftp-server` on the router, or p
 
 ```sh
 cd /root/arman-vpn
-./arman-vpn-core -setup-server admin
+./arman-vpn-core -setup-server admin -expose-panel
 ```
 
-- The panel and the proxy now listen on **0.0.0.0** (every address of the router), not only on `127.0.0.1` (the router itself). If the panel ever stops opening from your devices, check this, and run this step again.
+- The panel and the proxy now listen on **0.0.0.0** (every address of the router), not only on `127.0.0.1` (the router itself). Without `-expose-panel` the panel stays on `127.0.0.1` (reach it with `ssh -L 10820:127.0.0.1:10820 root@ROUTER`). If the panel ever stops opening from your devices, check this, and run this step again.
 - It prints the **panel** login and the **proxy** login. **Write them down**: they are shown only once.
 - Your own panel password: run `./arman-vpn-core -panel` now.
 - Never open the ports 10810 and 10820 on WAN.

@@ -23,6 +23,9 @@
 #                    SHA256SUMS.txt and SHA256SUMS.txt.sig)
 #   AROPL_VPN_SKIP_SIGNATURE=1  skip the checksums' signature (no OpenSSL 3;
 #                               a Mac without it skips it with a warning)
+#   EXPOSE_PANEL=1   a new server's web panel listens on every address
+#                    (plain HTTP); without it, on 127.0.0.1 only (reach it
+#                    through an SSH tunnel or an HTTPS reverse proxy)
 #   INSTALL_DIR, SERVICE_NAME, SERVICE_USER: the service's, as in
 #   core/scripts/install-systemd.sh
 set -euo pipefail
@@ -420,10 +423,16 @@ install_server() {
     return
   fi
 
-  # Open the panel and the proxy to the network, each behind a login.
-  step "Opening the panel and the proxy to the network"
+  # Open the proxy to the network, each part behind a login. The panel
+  # speaks plain HTTP, so it stays on this server unless EXPOSE_PANEL=1.
+  local expose="${EXPOSE_PANEL:-0}"
+  if [ "$expose" = 1 ]; then
+    step "Opening the panel and the proxy to the network"
+  else
+    step "Opening the proxy to the network"
+  fi
   local out
-  out="$($SUDO env ${SERVICE_ENV[@]+"${SERVICE_ENV[@]}"} bash "$COMMAND" setup-server "$user")" ||
+  out="$($SUDO env ${SERVICE_ENV[@]+"${SERVICE_ENV[@]}"} EXPOSE_PANEL="$expose" bash "$COMMAND" setup-server "$user")" ||
     die "setting up the logins failed; set them with: sudo arman-vpn panel"
   value() { printf '%s\n' "$out" | sed -n "s/^$1=//p"; }
   local panel_user panel_pass panel_port proxy_user proxy_pass proxy_port lan wan
@@ -450,10 +459,25 @@ install_server() {
   field "Password" "$panel_pass" "$YELLOW$BOLD"
   # Where the eye lands: where to open the panel.
   section "Open the web panel"
-  [ -z "$lan" ] || field "Local" "http://$lan:$panel_port/app/" "$CYAN$BOLD"
-  [ -z "$wan" ] || field "Global" "http://$wan:$panel_port/app/" "$CYAN$BOLD"
+  if [ "$expose" = 1 ]; then
+    [ -z "$lan" ] || field "Local" "http://$lan:$panel_port/app/" "$CYAN$BOLD"
+    [ -z "$wan" ] || field "Global" "http://$wan:$panel_port/app/" "$CYAN$BOLD"
+    warn "The panel speaks plain HTTP: put an HTTPS reverse proxy in front of it"
+    printf '    for use over the internet.\n'
+  else
+    # The panel answers this server only: an SSH tunnel reaches it.
+    printf '    On your computer, run:\n'
+    printf '      %sssh -L %s:127.0.0.1:%s %s@%s%s\n' "$CYAN$BOLD" "$panel_port" "$panel_port" "$(id -un)" "${wan:-${lan:-SERVER}}" "$OFF"
+    printf '    then open %shttp://127.0.0.1:%s/app/%s\n' "$CYAN$BOLD" "$panel_port" "$OFF"
+    printf '    %sOr put an HTTPS reverse proxy in front of 127.0.0.1:%s.%s\n' "$DIM" "$panel_port" "$OFF"
+    printf '    %sTo open the panel to the network instead (plain HTTP), install with EXPOSE_PANEL=1.%s\n' "$DIM" "$OFF"
+  fi
   printf '\n'
-  warn "An address does not open? Allow TCP ports $proxy_port and $panel_port"
+  if [ "$expose" = 1 ]; then
+    warn "An address does not open? Allow TCP ports $proxy_port and $panel_port"
+  else
+    warn "The proxy does not answer? Allow TCP port $proxy_port"
+  fi
   printf '    in the server'"'"'s firewall and the cloud provider'"'"'s.\n'
   command_menu
 }

@@ -37,17 +37,33 @@ var pageFiles embed.FS
 
 const (
 	sessionCookieName = "fvpn_session"
-	// sessionLifetime is the longest a browser keeps a cookie (Chrome caps
-	// cookie lifetimes at 400 days).
-	sessionLifetime     = 400 * 24 * time.Hour
-	failedLoginDelay    = time.Second
+	// sessionLifetime is how long a sign-in lasts.
+	sessionLifetime     = 30 * 24 * time.Hour
 	maxRequestBodyBytes = 1 << 20
-	minPasswordLength   = 6
+	// minPasswordLength holds for new passwords; a saved one keeps working.
+	minPasswordLength = 12
+	// After maxLoginFailures wrong logins from one address it waits
+	// loginBackoff, doubling with each further one up to 32 times; its count
+	// is forgotten loginFailureWindow after its last try. At most
+	// maxLoginClients addresses are counted.
+	maxLoginFailures   = 5
+	loginBackoff       = 30 * time.Second
+	loginFailureWindow = 30 * time.Minute
+	maxLoginClients    = 1024
 	// A sign-in link from the app works once, within loginLinkLifetime; at
 	// most maxLoginLinks wait at a time.
 	loginLinkLifetime = 15 * time.Minute
 	maxLoginLinks     = 16
 )
+
+// failedLoginDelay slows each wrong login; tests set it to zero.
+var failedLoginDelay = time.Second
+
+// loginTries is one address's wrong logins.
+type loginTries struct {
+	n           int
+	last, until time.Time
+}
 
 // dashboardServer serves the web dashboard and its JSON API. Without a
 // configured username it requires no login, which is meant for loopback
@@ -56,31 +72,28 @@ const (
 // A session cookie is signed rather than stored: "<expiry>.<HMAC-SHA256 of
 // the expiry, username, and password hash>" under the data folder's
 // session key (dashboard.key). It survives restarts and stays valid for
-// sessionLifetime, until the username or password changes (which signs
-// everyone out) or it is signed out.
+// sessionLifetime, until the username or password changes or someone signs
+// out: either signs everyone out (signing out replaces the session key).
 type dashboardServer struct {
 	d *Daemon
 
 	mu       sync.Mutex
 	server   *http.Server
 	listener net.Listener
-	// signedOut are cookies signed out since the start, until they expire.
-	signedOut map[string]time.Time
 	// links are the unused sign-in links, by code, with their expiry.
 	links map[string]time.Time
-	// checking allows one password check at a time, so that the delay
-	// after a wrong one also holds against many requests at once.
-	checking sync.Mutex
+	// tries are the wrong logins by client address.
+	tries map[string]loginTries
 }
 
 func newDashboardServer(d *Daemon) *dashboardServer {
-	return &dashboardServer{d: d, signedOut: make(map[string]time.Time), links: make(map[string]time.Time)}
+	return &dashboardServer{d: d, links: make(map[string]time.Time), tries: make(map[string]loginTries)}
 }
 
 // sessionToken signs a session for cfg's login that ends at expiry.
 func (s *dashboardServer) sessionToken(cfg config.Dashboard, expiry time.Time) string {
 	stamp := strconv.FormatInt(expiry.Unix(), 10)
-	mac := hmac.New(sha256.New, s.d.sessionKey)
+	mac := hmac.New(sha256.New, *s.d.sessionKey.Load())
 	mac.Write([]byte(stamp + "\x00" + cfg.Username + "\x00" + cfg.PasswordHash))
 	return stamp + "." + hex.EncodeToString(mac.Sum(nil))
 }
@@ -345,14 +358,19 @@ func (s *dashboardServer) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]bool{"authenticated": true})
 		return
 	}
-	if !s.checking.TryLock() {
-		writeError(w, http.StatusTooManyRequests, "another login is being checked; try again in a second")
+	client := clientAddress(r)
+	if wait := s.countLoginTry(client, time.Now()); wait > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Round(time.Second)/time.Second)))
+		writeError(w, http.StatusTooManyRequests, "too many wrong logins; wait "+wait.Round(time.Second).String())
 		return
 	}
-	defer s.checking.Unlock()
 	userOK := subtle.ConstantTimeCompare([]byte(in.Username), []byte(cfg.Dashboard.Username)) == 1
 	passOK := bcrypt.CompareHashAndPassword([]byte(cfg.Dashboard.PasswordHash), []byte(in.Password)) == nil
-	if !userOK || !passOK {
+	if userOK && passOK {
+		s.mu.Lock()
+		delete(s.tries, client)
+		s.mu.Unlock()
+	} else {
 		time.Sleep(failedLoginDelay)
 		logx.Warn("dashboard login failed remote=%s", r.RemoteAddr)
 		writeError(w, http.StatusUnauthorized, "wrong username or password")
@@ -360,6 +378,52 @@ func (s *dashboardServer) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	s.setSession(w, r, cfg.Dashboard)
 	writeJSON(w, http.StatusOK, map[string]bool{"authenticated": true})
+}
+
+// clientAddress is the address a login comes from, without its port.
+// shortcut: behind a reverse proxy every client shares the proxy's address
+// (X-Forwarded-For can be forged); count by that header only if the panel
+// ever has to trust a proxy.
+func clientAddress(r *http.Request) string {
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+// countLoginTry counts a login from client before its password is checked,
+// so parallel guesses count too, and returns how long it must wait first
+// (0: go ahead). A right password clears the count.
+func (s *dashboardServer) countLoginTry(client string, now time.Time) time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.tries[client]
+	if now.Before(t.until) {
+		return t.until.Sub(now)
+	}
+	if ok && now.Sub(t.last) > loginFailureWindow {
+		t = loginTries{}
+	}
+	if !ok && len(s.tries) >= maxLoginClients {
+		for c, old := range s.tries {
+			if now.Sub(old.last) > loginFailureWindow && now.After(old.until) {
+				delete(s.tries, c)
+			}
+		}
+		for c := range s.tries {
+			if len(s.tries) < maxLoginClients {
+				break
+			}
+			delete(s.tries, c) // still full: forget any one
+		}
+	}
+	t.n++
+	t.last = now
+	if t.n >= maxLoginFailures {
+		t.until = now.Add(loginBackoff << min(t.n-maxLoginFailures, 5))
+	}
+	s.tries[client] = t
+	return 0
 }
 
 // setSession gives the browser a session cookie for login. Behind an HTTPS
@@ -450,16 +514,17 @@ func writePage(w http.ResponseWriter, status int, name string) {
 	_, _ = w.Write(data)
 }
 
+// handleLogout signs the browser out. A signed-in browser's sign-out
+// replaces the session key, so its cookie (and every other one) stops
+// working, also after a restart; the app and the tray keep their local token.
 func (s *dashboardServer) handleLogout(w http.ResponseWriter, r *http.Request) {
-	if cookie, err := r.Cookie(sessionCookieName); err == nil {
-		s.mu.Lock()
-		for value, expiry := range s.signedOut {
-			if time.Now().After(expiry) {
-				delete(s.signedOut, value)
-			}
+	if s.validSession(r) {
+		key, err := newSessionKey(s.d.paths.SessionKey)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
 		}
-		s.signedOut[cookie.Value] = time.Now().Add(sessionLifetime)
-		s.mu.Unlock()
+		s.d.sessionKey.Store(&key)
 	}
 	http.SetCookie(w, &http.Cookie{Name: sessionCookieName, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 	writeJSON(w, http.StatusOK, map[string]bool{"authenticated": false})
@@ -476,13 +541,7 @@ func (s *dashboardServer) validSession(r *http.Request) bool {
 		return false
 	}
 	want := s.sessionToken(s.d.config().Dashboard, time.Unix(unix, 0))
-	if !hmac.Equal([]byte(cookie.Value), []byte(want)) {
-		return false
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, out := s.signedOut[cookie.Value]
-	return !out
+	return hmac.Equal([]byte(cookie.Value), []byte(want))
 }
 
 // handleSetLogin gives the panel a new login: the username and password in
@@ -560,12 +619,14 @@ type ServerLogin struct {
 	DashboardPort, ProxyPort             string
 }
 
-// SetupServer opens the dashboard and the proxy to the network for a new
-// headless install (install.sh), each behind its own login: the dashboard
-// login for username (a random one, PanelUsername, when empty or "-") with
-// a random password, and a random proxy login (ProxyUsername), so the proxy
-// can be shared on the local network. The ports stay as configured.
-func SetupServer(cfg *config.Config, username string) (ServerLogin, error) {
+// SetupServer sets up a new headless install (install.sh), each part behind
+// its own login: the dashboard login for username (a random one,
+// PanelUsername, when empty or "-") with a random password, and a random
+// proxy login (ProxyUsername). The proxy opens to the network, so it can be
+// shared; the dashboard, which speaks plain HTTP, answers this machine only
+// (reach it through an SSH tunnel or an HTTPS reverse proxy) unless
+// exposePanel opens it to the network too. The ports stay as configured.
+func SetupServer(cfg *config.Config, username string, exposePanel bool) (ServerLogin, error) {
 	if strings.TrimSpace(username) == "-" {
 		username = ""
 	}
@@ -586,7 +647,11 @@ func SetupServer(cfg *config.Config, username string) (ServerLogin, error) {
 		return ServerLogin{}, err
 	}
 	cfg.Dashboard.Username, cfg.Dashboard.PasswordHash = username, hash
-	cfg.Dashboard.Listen = net.JoinHostPort("0.0.0.0", login.DashboardPort)
+	panelHost := "127.0.0.1"
+	if exposePanel {
+		panelHost = "0.0.0.0"
+	}
+	cfg.Dashboard.Listen = net.JoinHostPort(panelHost, login.DashboardPort)
 	cfg.Proxy.Listen = net.JoinHostPort("0.0.0.0", login.ProxyPort)
 	cfg.Proxy.Username, cfg.Proxy.Password = login.ProxyUsername, login.ProxyPassword
 	return login, cfg.Validate()

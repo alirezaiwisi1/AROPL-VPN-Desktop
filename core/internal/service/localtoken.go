@@ -50,6 +50,11 @@ func loadSessionKey(path string) ([]byte, error) {
 	if data, err := os.ReadFile(path); err == nil && len(data) == 32 {
 		return data, nil
 	}
+	return newSessionKey(path)
+}
+
+// newSessionKey writes a new random session key to path and returns it.
+func newSessionKey(path string) ([]byte, error) {
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
 		return nil, err

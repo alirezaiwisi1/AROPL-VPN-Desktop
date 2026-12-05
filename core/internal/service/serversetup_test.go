@@ -8,16 +8,17 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-// A new server's dashboard and proxy open to the network, each behind its
-// own random password; the ports stay.
+// A new server's proxy opens to the network and its dashboard stays on this
+// machine (unless asked), each behind its own random password; the ports stay.
 func TestSetupServer(t *testing.T) {
 	cfg := newTestDaemon(t).config()
 	cfg.Dashboard.Listen, cfg.Proxy.Listen = "127.0.0.1:9898", "127.0.0.1:9899"
-	login, err := SetupServer(&cfg, " ops ")
+	exposed := cfg
+	login, err := SetupServer(&cfg, " ops ", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Dashboard.Listen != "0.0.0.0:9898" || cfg.Proxy.Listen != "0.0.0.0:9899" {
+	if cfg.Dashboard.Listen != "127.0.0.1:9898" || cfg.Proxy.Listen != "0.0.0.0:9899" {
 		t.Fatalf("listen addresses: dashboard %q, proxy %q", cfg.Dashboard.Listen, cfg.Proxy.Listen)
 	}
 	if login.DashboardPort != "9898" || login.ProxyPort != "9899" {
@@ -36,13 +37,17 @@ func TestSetupServer(t *testing.T) {
 		t.Fatal("the proxy password was not stored")
 	}
 
+	if _, err := SetupServer(&exposed, "ops", true); err != nil || exposed.Dashboard.Listen != "0.0.0.0:9898" {
+		t.Fatalf("expose-panel: dashboard %q, %v", exposed.Dashboard.Listen, err)
+	}
+
 	empty := newTestDaemon(t).config()
-	if login, err := SetupServer(&empty, "-"); err != nil || !regexp.MustCompile(`^panel[2-9]{4}$`).MatchString(login.DashboardUsername) {
+	if login, err := SetupServer(&empty, "-", false); err != nil || !regexp.MustCompile(`^panel[2-9]{4}$`).MatchString(login.DashboardUsername) {
 		t.Fatalf("an empty username becomes admin: %+v, %v", login, err)
 	}
 	for _, bad := range []string{"a b", "a:b", strings.Repeat("x", 65)} {
 		cfg := newTestDaemon(t).config()
-		if _, err := SetupServer(&cfg, bad); err == nil {
+		if _, err := SetupServer(&cfg, bad, false); err == nil {
 			t.Fatalf("username %q accepted", bad)
 		}
 	}
