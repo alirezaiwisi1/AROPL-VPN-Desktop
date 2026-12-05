@@ -12,7 +12,7 @@ also need the browser sign-in.
 ## 1. Sign in with the browser in an app
 
 1. Install the Arman VPN app on Windows, macOS, or Android
-   ([downloads](https://github.com/alirezaiwisi1/AROPL-VPN#downloads)).
+   ([downloads](https://github.com/alirezaiwisi1/AROPL-VPN-Desktop#downloads)).
 2. Open **Accounts** and change **Sign-in method** from the default,
    **Sign in directly**, to **Sign in with the browser**.
 3. Press **Add account** and sign in on Mozilla's page. Any verification

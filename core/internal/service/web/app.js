@@ -1314,7 +1314,7 @@ function renderSignIn(view) {
           el("a", {
             class: "btn primary",
             style: "margin-top:10px; width:fit-content",
-            href: "https://github.com/alirezaiwisi1/AROPL-VPN/blob/main/docs/BROWSER-SIGNIN.md",
+            href: "https://github.com/alirezaiwisi1/AROPL-VPN-Desktop/blob/main/docs/BROWSER-SIGNIN.md",
             target: "_blank",
             rel: "noreferrer",
             text: "How to do it",

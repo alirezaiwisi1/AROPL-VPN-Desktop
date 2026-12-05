@@ -311,7 +311,7 @@ func interactiveSignIn() (*fxa.TokenResponse, string, string) {
 
 // accountTransferGuide explains signing in with the app's browser page
 // and moving the account to a device without one.
-const accountTransferGuide = "https://github.com/alirezaiwisi1/AROPL-VPN/blob/main/docs/BROWSER-SIGNIN.md"
+const accountTransferGuide = "https://github.com/alirezaiwisi1/AROPL-VPN-Desktop/blob/main/docs/BROWSER-SIGNIN.md"
 
 // printBlockedHint suggests the app's browser sign-in when Fastly's bot
 // check keeps refusing the terminal one.

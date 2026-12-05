@@ -1,15 +1,13 @@
 # Tests every push and pull request. A tag "v<version>" (the version in
-# app/pubspec.yaml) also builds Windows, macOS, Android, Linux, and the Linux
+# app/pubspec.yaml) also builds Windows, macOS, Linux, and the Linux
 # core, and publishes them as a GitHub release, each file twice: under a
 # fixed name, which the README's releases/latest/download links fetch, and
-# with the version in its name (AROPL-VPN-1.2.3-Android-arm64-v8a.apk),
+# with the version in its name (AROPL-VPN-1.2.3-Windows-x64.zip),
 # which the apps' update fetches. "Run workflow" builds without
 # publishing. The same tag publishes the container image
 # (.github/workflows/docker.yml): the Linux core, not the desktop app.
 #
-# Secrets for the Android release key (required for a tag):
-#   ANDROID_KEYSTORE_BASE64    the .jks file, base64-encoded
-#   ANDROID_KEYSTORE_PASSWORD  its password (PKCS12: also the key's)
+# Android is built in alirezaiwisi1/AROPL-VPN.
 #
 # Secrets for the optional build profile (.github/actions/build-profile).
 # Without them every build is the ordinary client, which is what this
@@ -175,122 +173,6 @@ jobs:
 
   # Also on pull requests, so a broken Gradle setup, resource or icon shows
   # before a release.
-  android:
-    needs: test
-    if: (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request') && (vars.PLATFORMS == '' || contains(vars.PLATFORMS, 'android'))
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: core/go.mod
-          cache-dependency-path: core/go.sum
-      - uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: 21
-      - uses: subosito/flutter-action@v2
-        with:
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          channel: stable
-          cache: true
-      - name: NDK and gomobile
-        run: |
-          ndk="$(sed -n 's/.*ndkVersion = "\(.*\)".*/\1/p' app/android/app/build.gradle.kts)"
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk" > /dev/null
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk" >> "$GITHUB_ENV"
-          go install "golang.org/x/mobile/cmd/gomobile@$GOMOBILE_VERSION" "golang.org/x/mobile/cmd/gobind@$GOMOBILE_VERSION"
-      - name: Release key
-        env:
-          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-        run: |
-          # Every APK this workflow uploads is signed with the release key:
-          # a debug-signed one cannot update an installed copy.
-          if [ -z "$KEYSTORE" ]; then
-            echo "::error::the APKs need the ANDROID_KEYSTORE_BASE64 and ANDROID_KEYSTORE_PASSWORD secrets"
-            exit 1
-          fi
-          printf '%s' "$KEYSTORE" | base64 -d > app/android/release.jks
-          printf 'storeFile=../release.jks\nstorePassword=%s\nkeyAlias=release\nkeyPassword=%s\n' "$PASSWORD" "$PASSWORD" > app/android/key.properties
-      # The optional build profile, when this repository has the secrets for
-      # one; without them this does nothing and the ordinary client is built.
-      # The WARP engine for this platform, pinned (.github/actions/warp-engine).
-      - name: WARP engine
-        uses: ./.github/actions/warp-engine
-        with:
-          platforms: android-arm64-v8a.tar.gz=android-arm64-v8a android-armeabi-v7a.tar.gz=android-armeabi-v7a android-x86_64.tar.gz=android-x86_64
-      - name: Build profile
-        uses: ./.github/actions/build-profile
-        with:
-          repository: ${{ secrets.PROFILE_MODULE_REPO }}
-          ssh-key: ${{ secrets.PROFILE_MODULE_KEY }}
-          key: ${{ secrets.PROFILE_RELAY_KEY }}
-      - name: Build
-        env:
-          # The key the build profile is built with, when there is one.
-          ARMAN_PROFILE_KEY: ${{ secrets.PROFILE_RELAY_KEY }}
-        run: |
-          v='${{ needs.test.outputs.version }}'
-          mkdir -p app/android/app/libs
-          flags="-s -w -X github.com/armanlife/arman-vpn-client/core/internal/version.Current=$v"
-          # The build scripts' optional local settings (scripts/build-local.sh,
-          # which the step above puts there when there is a profile). Without
-          # it the ordinary library is built, which is what this repository's
-          # sources make on their own; scripts/build-android.ps1 does the same
-          # for a local build.
-          root="$PWD"
-          local_tags=''
-          local_ldflags=''
-          local_module=''
-          local_dir=''
-          if [ -f scripts/build-local.sh ]; then . scripts/build-local.sh; fi
-          flags="$flags$local_ldflags"
-          if [ -n "$local_tags" ]; then
-            # gomobile builds from a temporary module of its own, so the
-            # workspace file cannot reach a local module the way a desktop
-            # build does: gomobile's generated package is not a workspace
-            # member. A replace, added for this build only and taken out
-            # again, links it instead.
-            (
-              cd core
-              trap 'git checkout -- go.mod go.sum' EXIT
-              go mod edit "-require=$local_module@v0.0.0" "-replace=$local_module@v0.0.0=$local_dir"
-              # gomobile runs go mod tidy, which must not look a replaced
-              # local module up on the module proxy or the checksum database.
-              export GOWORK=off GOPRIVATE="$local_module" GOFLAGS=-mod=mod
-              gomobile bind -target=android -androidapi 24 -trimpath -tags "$local_tags" \
-                -ldflags "$flags" \
-                -o ../app/android/app/libs/core.aar ./mobile
-            )
-          else
-            (cd core && gomobile bind -target=android -androidapi 24 -trimpath \
-              -ldflags "$flags" \
-              -o ../app/android/app/libs/core.aar ./mobile)
-          fi
-          # The WARP engine goes into the APK as libaether.so, which Android
-          # unpacks where the app may run it (scripts/build-android.ps1).
-          for abi in arm64-v8a armeabi-v7a x86_64; do
-            install -D -m 0755 "third_party/aether/android-$abi/aether" "app/android/app/src/main/jniLibs/$abi/libaether.so"
-          done
-          cd app
-          flutter pub get
-          mkdir -p ../out
-          flutter build apk --release --split-per-abi --dart-define=APP_VERSION=$v
-          for abi in arm64-v8a armeabi-v7a x86_64; do
-            cp "build/app/outputs/flutter-apk/app-$abi-release.apk" "../out/Arman-VPN-Android-$abi.apk"
-          done
-          flutter build apk --release --dart-define=APP_VERSION=$v
-          cp build/app/outputs/flutter-apk/app-release.apk ../out/Arman-VPN-Android-universal.apk
-      - name: Remove the key
-        if: always()
-        run: rm -f app/android/release.jks app/android/key.properties
-      - uses: actions/upload-artifact@v7
-        with:
-          name: android
-          path: out/*
-          if-no-files-found: error
-
   linux:
     needs: test
     if: (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && (vars.PLATFORMS == '' || contains(vars.PLATFORMS, 'linux'))
@@ -513,7 +395,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [test, windows, android, linux, linux-desktop, macos]
+    needs: [test, windows, linux, linux-desktop, macos]
     # A platform left out by PLATFORMS is skipped, not failed: the release
     # goes on with the rest.
     if: startsWith(github.ref, 'refs/tags/v') && !failure() && !cancelled()
