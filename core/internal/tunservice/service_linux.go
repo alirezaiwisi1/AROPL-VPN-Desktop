@@ -19,7 +19,7 @@ const unitName = tunapi.ServiceName + ".service"
 // good (stopForGood).
 const unit = `[Unit]
 Description=Arman VPN TUN
-Documentation=https://github.com/alirezaiwisi1/AROPL-VPN
+Documentation=https://github.com/alirezaiwisi1/AROPL-VPN-Desktop
 After=network.target
 
 [Service]

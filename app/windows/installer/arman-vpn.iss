@@ -44,9 +44,9 @@ AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
 AppPublisher=Arman
-AppPublisherURL=https://github.com/alirezaiwisi1/AROPL-VPN
-AppSupportURL=https://github.com/alirezaiwisi1/AROPL-VPN/issues
-AppUpdatesURL=https://github.com/alirezaiwisi1/AROPL-VPN/releases
+AppPublisherURL=https://github.com/alirezaiwisi1/AROPL-VPN-Desktop
+AppSupportURL=https://github.com/alirezaiwisi1/AROPL-VPN-Desktop/issues
+AppUpdatesURL=https://github.com/alirezaiwisi1/AROPL-VPN-Desktop/releases
 VersionInfoVersion={#AppVersion}
 DefaultDirName={code:DefaultDir}
 ; The folder is asked on the first install only; an update goes where the
