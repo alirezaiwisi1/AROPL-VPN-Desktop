@@ -19,7 +19,7 @@ import (
 func TestBackupNamesIncludeLocalTimeAndDifferWithinADay(t *testing.T) {
 	now := time.Date(2026, 11, 9, 20, 45, 8, 0, time.FixedZone("local", 3*3600+30*60))
 	first := backupFileName(now)
-	if first != "Arman-VPN-backup-2026-11-09_20-45-08.zip" {
+	if first != "AROPL-VPN-backup-2026-11-09_20-45-08.zip" {
 		t.Fatalf("unexpected backup name: %s", first)
 	}
 	if first == backupFileName(now.Add(time.Second)) {
@@ -240,7 +240,7 @@ func TestBackupAPI(t *testing.T) {
 	c := newDashboardClient(t, from)
 	rec := c.do(http.MethodGet, "/api/backup", nil)
 	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "application/zip" ||
-		!strings.Contains(rec.Header().Get("Content-Disposition"), "Arman-VPN-backup-") {
+		!strings.Contains(rec.Header().Get("Content-Disposition"), "AROPL-VPN-backup-") {
 		t.Fatalf("export: %d %v", rec.Code, rec.Header())
 	}
 	data := rec.Body.Bytes()
@@ -263,4 +263,83 @@ func TestBackupAPI(t *testing.T) {
 		t.Fatalf("a bad file: %d %s", rec.Code, rec.Body)
 	}
 
+}
+
+// withBackupApp returns the backup with backup.json naming app instead.
+func withBackupApp(t *testing.T, data []byte, app string) []byte {
+	t.Helper()
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	zw := zip.NewWriter(&out)
+	for _, f := range zr.File {
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body bytes.Buffer
+		if _, err := body.ReadFrom(rc); err != nil {
+			t.Fatal(err)
+		}
+		rc.Close()
+		content := body.Bytes()
+		if f.Name == backupInfoName {
+			var info map[string]any
+			if err := json.Unmarshal(content, &info); err != nil {
+				t.Fatal(err)
+			}
+			info["app"] = app
+			if content, err = json.Marshal(info); err != nil {
+				t.Fatal(err)
+			}
+		}
+		w, err := zw.Create(f.Name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(content); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return out.Bytes()
+}
+
+// A new backup names AROPL VPN; one made before 1.0.35, which names
+// Arman VPN, still opens and is taken in.
+func TestBackupNamesAROPLAndTakesInOldArmanBackups(t *testing.T) {
+	from := newTestDaemon(t)
+	id := addTestAccount(t, from, "one")
+	if err := from.store.SetPassword(id, "password-one"); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := from.writeBackup(&buf); err != nil {
+		t.Fatal(err)
+	}
+	contents, err := newTestDaemon(t).inspectBackup(buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contents.Info == nil || contents.Info.App != "AROPL VPN" {
+		t.Fatalf("new backup info = %+v", contents.Info)
+	}
+
+	old := withBackupApp(t, buf.Bytes(), "Arman VPN")
+	to := newTestDaemon(t)
+	contents, err = to.inspectBackup(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contents.Info == nil || contents.Info.App != "Arman VPN" || len(contents.Accounts) != 1 || contents.Accounts[0].Email != "one@example.com" {
+		t.Fatalf("old backup inspect = %+v", contents)
+	}
+	added, updated, err := to.importBackup(old)
+	if err != nil || added != 1 || updated != 0 {
+		t.Fatalf("old backup import = %d added, %d updated, %v", added, updated, err)
+	}
 }

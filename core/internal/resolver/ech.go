@@ -48,17 +48,32 @@ func LookupECH(ctx context.Context, host string) ([]byte, time.Duration, error) 
 	return Current().LookupECH(ctx, host)
 }
 
-// LookupECH asks the resolver's servers and the fallback ones at once for
-// host's HTTPS record; the first answer with a key wins. Every server
-// saying that there is none is ErrNoECH. Keys are not cached here: the
-// caller keeps one for its TTL.
+// LookupECH asks the resolver's servers for host's HTTPS record; the
+// first answer with a key wins. The public fallback servers are asked only
+// when there are no configured servers (the system's DNS), or after every
+// configured one failed (none said there is no key) and
+// dns.fallback_to_system allows leaving them: a
+// user's own DNS must not see the relay's name go to Cloudflare and Google
+// in plain DNS beside it. Every server saying that there is none is
+// ErrNoECH. Keys are not cached here: the caller keeps one for its TTL.
 func (r *Resolver) LookupECH(ctx context.Context, host string) ([]byte, time.Duration, error) {
 	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 	query, err := httpsQuery(host)
 	if err != nil {
 		return nil, 0, err
 	}
-	servers := r.echServers()
+	first, then := r.echServers()
+	key, ttl, err := lookupECHFrom(ctx, query, first)
+	if err != nil && !errors.Is(err, ErrNoECH) && len(then) > 0 && ctx.Err() == nil {
+		key, ttl, err = lookupECHFrom(ctx, query, then)
+	}
+	if err != nil {
+		return nil, 0, fmt.Errorf("ECH key of %s: %w", host, err)
+	}
+	return key, ttl, nil
+}
+
+func lookupECHFrom(ctx context.Context, query []byte, servers []server) ([]byte, time.Duration, error) {
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
 	type answer struct {
@@ -87,28 +102,29 @@ func (r *Resolver) LookupECH(ctx context.Context, host string) ([]byte, time.Dur
 		}
 		errs = append(errs, fmt.Errorf("%s: %w", a.source, a.err))
 	}
-	return nil, 0, fmt.Errorf("ECH key of %s: %w", host, errs)
+	return nil, 0, errs
 }
 
-// echServers are the configured servers and the fallback ones, each once.
-func (r *Resolver) echServers() []server {
-	var out []server
-	seen := map[string]bool{}
-	add := func(s server) {
-		if !seen[s.String()] {
-			seen[s.String()] = true
-			out = append(out, s)
-		}
+// echServers are the servers asked first and, when allowed, those asked
+// after they all failed: the configured servers, then the fallback ones not
+// among them; with no configured servers, the fallback ones.
+func (r *Resolver) echServers() (first, then []server) {
+	if r.System() {
+		return echFallback(), nil
 	}
-	if r != nil {
-		for _, s := range r.servers {
-			add(s)
-		}
+	if !r.fallback {
+		return r.servers, nil
+	}
+	seen := map[string]bool{}
+	for _, s := range r.servers {
+		seen[s.String()] = true
 	}
 	for _, s := range echFallback() {
-		add(s)
+		if !seen[s.String()] {
+			then = append(then, s)
+		}
 	}
-	return out
+	return r.servers, then
 }
 
 // httpsQuery asks for host's HTTPS record, with room for a large answer

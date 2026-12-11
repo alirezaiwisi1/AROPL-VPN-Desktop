@@ -194,6 +194,7 @@ List<(SettingsSection, String)> settingsIndex(AppLocalizations l) => [
   (SettingsSection.relay, l.personalRelay),
   (SettingsSection.relay, l.sharedRelay),
   (SettingsSection.fragment, l.tlsFragment),
+  (SettingsSection.fragment, l.warpSni),
   (SettingsSection.warp, l.warp),
   (SettingsSection.warp, l.warpMode),
   (SettingsSection.routing, l.blockAds),
@@ -277,6 +278,8 @@ class _SettingsPageState extends State<SettingsPage> {
   Map<String, Object?>? _config;
   bool _saving = false;
   String? _dnsPreset;
+  // Custom WARP SNI picked in the TLS fragment list but not saved yet.
+  bool _customSni = false;
 
   CoreController get _core => widget.core;
 
@@ -295,7 +298,14 @@ class _SettingsPageState extends State<SettingsPage> {
   Future<void> _load() async {
     try {
       final config = await _core.settings();
-      if (mounted) setState(() => _config = config);
+      // A Custom WARP SNI pick that was never saved (or was saved empty, or
+      // reset) no longer shows: the list shows what the core holds.
+      if (mounted) {
+        setState(() {
+          _config = config;
+          _customSni = false;
+        });
+      }
     } on CoreApiException catch (e) {
       if (mounted) showError(context, e.message);
     } on CoreUnavailable {
@@ -1121,38 +1131,68 @@ class _SettingsPageState extends State<SettingsPage> {
   /// that filters by server name (network.hello_split).
   Widget _fragment(AppLocalizations l) {
     final mode = _str(['network', 'hello_split']);
+    final warpSni = _str(['network', 'warp_sni']);
+    final group = warpSni.isNotEmpty || _customSni
+        ? 'custom'
+        : (mode.isEmpty ? 'auto' : mode);
     return Panel(
       title: l.tlsFragment,
       icon: Icons.content_cut_rounded,
-      child: RadioGroup<String>(
-        groupValue: mode.isEmpty ? 'auto' : mode,
-        onChanged: (v) {
-          if (v == null || _saving) return;
-          _save({
-            ['network', 'hello_split']: v,
-          });
-        },
-        child: Column(
-          children: [
-            for (final (value, label, hint) in [
-              ('off', l.tlsFragmentOff, l.tlsFragmentOffHint),
-              ('auto', l.tlsFragmentAuto, l.tlsFragmentAutoHint),
-              (
-                'first-byte',
-                l.tlsFragmentFirstByte,
-                l.tlsFragmentFirstByteHint,
-              ),
-              ('sni', l.tlsFragmentSni, l.tlsFragmentSniHint),
-              ('record', l.tlsFragmentRecord, l.tlsFragmentRecordHint),
-            ])
-              RadioListTile<String>(
-                value: value,
-                title: Text(label),
-                subtitle: Text(hint),
-                contentPadding: EdgeInsets.zero,
-              ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          RadioGroup<String>(
+            groupValue: group,
+            onChanged: (v) {
+              if (v == null || _saving) return;
+              // Custom only shows the field; it is saved from there.
+              if (v == 'custom') return setState(() => _customSni = true);
+              _customSni = false;
+              // Any other choice drops the custom SNI: WARP back to its ladder.
+              _save({
+                ['network', 'hello_split']: v,
+                ['network', 'warp_sni']: '',
+              });
+            },
+            child: Column(
+              children: [
+                for (final (value, label, hint) in [
+                  ('off', l.tlsFragmentOff, l.tlsFragmentOffHint),
+                  ('auto', l.tlsFragmentAuto, l.tlsFragmentAutoHint),
+                  (
+                    'first-byte',
+                    l.tlsFragmentFirstByte,
+                    l.tlsFragmentFirstByteHint,
+                  ),
+                  ('sni', l.tlsFragmentSni, l.tlsFragmentSniHint),
+                  ('record', l.tlsFragmentRecord, l.tlsFragmentRecordHint),
+                  ('custom', l.warpSni, l.warpSniHint),
+                ])
+                  RadioListTile<String>(
+                    value: value,
+                    title: Text(label),
+                    subtitle: Text(hint),
+                    contentPadding: EdgeInsets.zero,
+                  ),
+              ],
+            ),
+          ),
+          // network.warp_sni: tried first by the WARP engine when set.
+          if (group == 'custom') ...[
+            const SizedBox(height: 12),
+            _TextSetting(
+              label: l.warpSni,
+              hint: l.warpSniHint,
+              value: _str(['network', 'warp_sni']),
+              validator: (v) => v.trim().isEmpty || validSni(v.trim())
+                  ? null
+                  : l.warpSniInvalid,
+              onSave: (v) => _save({
+                ['network', 'warp_sni']: v.trim(),
+              }),
+            ),
           ],
-        ),
+        ],
       ),
     );
   }

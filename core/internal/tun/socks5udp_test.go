@@ -151,3 +151,39 @@ func TestAssociationEndsWithItsConnection(t *testing.T) {
 		t.Fatal("Recv goes on after the proxy closed")
 	}
 }
+
+// A relay that keeps refusing (its socket gone, the TCP connection still
+// up) ends Recv instead of retrying it forever.
+func TestRecvEndsWhenTheRelayKeepsRefusing(t *testing.T) {
+	gone, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay := gone.LocalAddr().(*net.UDPAddr)
+	_ = gone.Close()
+	conn, err := net.DialUDP("udp", nil, relay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl, peer := net.Pipe()
+	defer peer.Close()
+	a := &UDPAssociation{ctrl: ctrl, conn: conn}
+	defer a.Close()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := a.Recv(make([]byte, 10))
+		done <- err
+	}()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		_ = a.Send("192.0.2.1:9", []byte("x"))
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("no error")
+			}
+			return
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	t.Fatal("Recv went on retrying a relay that keeps refusing")
+}

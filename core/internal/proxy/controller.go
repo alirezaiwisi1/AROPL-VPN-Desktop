@@ -116,6 +116,9 @@ type Controller struct {
 	// mu; sessionFactory dials proxyURL); the failover changes both.
 	server   Candidate
 	proxyURL *url.URL
+	// network counts Reconnects (network changes), guarded by mu: a session
+	// dialed before one is on the old network and is not published.
+	network uint64
 
 	// Guarded by mu: the latest quota state and the outcome of the last
 	// renewal, reported in the status file without any secret.
@@ -146,9 +149,9 @@ func (c *Controller) Transport() string { return c.transports.current() }
 // use now.
 func (c *Controller) Transports() []string { return c.transports.fromCurrent() }
 
-// ResetTransport goes back to the user's transport for the next session:
-// on another network, it may connect again.
-func (c *Controller) ResetTransport() { c.transports.reset() }
+// ResetTransport goes back to the user's transport first for the next
+// session: on another network, it may connect again.
+func (c *Controller) ResetTransport(first string) { c.transports.reset(first) }
 
 func NewController(cfg ControllerConfig) (*Controller, error) {
 	// The custom and spare edges are for the recommended location's servers.
@@ -160,7 +163,11 @@ func NewController(cfg ControllerConfig) (*Controller, error) {
 		}
 		switch transports.current() {
 		case TransportH3:
-			return newH3ProxySession(target, token, cfg.Timeout)
+			// QUIC cannot go through an upstream SOCKS5 proxy (WARP
+			// included, which may come up after the engine started).
+			if resolver.UpstreamProxy() == "" {
+				return newH3ProxySession(target, token, cfg.Timeout)
+			}
 		case TransportH1:
 			return newH1ProxySession(target, token, cfg.Timeout)
 		}
@@ -267,6 +274,9 @@ func (c *Controller) openTunnel(authority, clientKey string) (net.Conn, error) {
 			// The keepalive already saw this session die; rebuild it instead of
 			// spending a request to rediscover that.
 			lastErr = errProxySessionUnhealthy
+			if isSessionDraining(session) {
+				lastErr = errSessionDraining
+			}
 			cause = lastErr
 			failedSession = ms
 			c.markSessionUnusable(ms)
@@ -343,7 +353,7 @@ func (c *Controller) noteDeadPath(ms *managedSession, cause error) {
 		return
 	}
 	var answered *proxyConnectHTTPError
-	if errors.As(cause, &answered) || errors.Is(cause, ErrNoUsableSession) || closedByUs(cause) {
+	if errors.As(cause, &answered) || errors.Is(cause, ErrNoUsableSession) || errors.Is(cause, errSessionDraining) || closedByUs(cause) {
 		return
 	}
 	stallEdge(ms.server, ms.edge)
@@ -435,8 +445,22 @@ func (c *Controller) maybeCloseLocked(ms *managedSession) {
 }
 
 func (c *Controller) swapSession(newSession proxySession, rawToken string, expiresAt time.Time) bool {
+	return c.swapSessionOn(c.networkGeneration(), newSession, rawToken, expiresAt)
+}
+
+// networkGeneration is the network count a dial starts on (swapSessionOn).
+func (c *Controller) networkGeneration() uint64 {
 	c.mu.Lock()
-	if c.closed {
+	defer c.mu.Unlock()
+	return c.network
+}
+
+// swapSessionOn publishes a session dialed on network generation gen,
+// unless a Reconnect came since: that session's connection belongs to the
+// network that is gone, and would replace the one dialed on the new network.
+func (c *Controller) swapSessionOn(gen uint64, newSession proxySession, rawToken string, expiresAt time.Time) bool {
+	c.mu.Lock()
+	if c.closed || c.network != gen {
 		c.mu.Unlock()
 		_ = newSession.Close()
 		return false
@@ -457,6 +481,40 @@ func (c *Controller) swapSession(newSession proxySession, rawToken string, expir
 	c.mu.Unlock()
 	c.writeStatus("session_swapped")
 	return true
+}
+
+// swapReconnectSession replaces the session only if the snapshot Reconnect
+// dialed with is still current. Unlike ordinary swaps, a network reconnect
+// closes the old session at once because its connections belong to the old network.
+func (c *Controller) swapReconnectSession(newSession proxySession, token string, expiresAt time.Time, expected *managedSession, expectedToken string) error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		_ = newSession.Close()
+		return ErrNoUsableSession
+	}
+	if c.current != expected || expected == nil || expected.rawToken != expectedToken {
+		c.mu.Unlock()
+		_ = newSession.Close()
+		return nil
+	}
+	old := c.current
+	c.current = &managedSession{
+		session:   newSession,
+		rawToken:  token,
+		expiresAt: expiresAt,
+		accepting: true,
+		server:    c.server.Addr,
+		edge:      sessionEdge(c.server.Addr),
+	}
+	old.accepting = false
+	if old.session != nil {
+		_ = old.session.Close()
+		old.session = nil
+	}
+	c.mu.Unlock()
+	c.writeStatus("session_swapped")
+	return nil
 }
 
 func (c *Controller) disableExpiredSession(now time.Time) {
@@ -501,35 +559,16 @@ func (c *Controller) Reconnect() error {
 		return ErrNoUsableSession
 	}
 	token, expiresAt := old.rawToken, old.expiresAt
+	c.network++
 	c.mu.Unlock()
 	c.udp.reset()
 	session, err := c.sessionFactory(token)
 	if err != nil {
 		return err
 	}
-	// Swap only if nothing replaced or renewed the session meanwhile (a
-	// renewal, a rebuild, or a second Reconnect): the new session would
-	// otherwise carry an older pass than the one it replaces.
-	c.mu.Lock()
-	if c.closed || c.current != old || old.rawToken != token {
-		c.mu.Unlock()
-		_ = session.Close()
-		if c.isClosed() {
-			return ErrNoUsableSession
-		}
-		return nil
-	}
-	c.mu.Unlock()
-	if !c.swapSession(session, token, expiresAt) {
-		return ErrNoUsableSession
-	}
-	c.mu.Lock()
-	if old.session != nil {
-		_ = old.session.Close()
-		old.session = nil
-	}
-	c.mu.Unlock()
-	return nil
+	// Validate the snapshot and publish in one critical section: otherwise a
+	// renewal between validation and swap could be overwritten by this older pass.
+	return c.swapReconnectSession(session, token, expiresAt, old, token)
 }
 
 // currentServer returns the server new sessions are opened to.

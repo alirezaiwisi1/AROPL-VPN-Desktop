@@ -69,6 +69,15 @@ func (e *proxyEngine) selection() (proxy.Candidate, string) {
 	return e.selected, e.selectionSource
 }
 
+// listenAddr is the user's listener's address; "" when it is closed
+// (Daemon.SetUserProxy).
+func (e *proxyEngine) listenAddr() string {
+	if e.listener == nil {
+		return ""
+	}
+	return e.listener.Addr().String()
+}
+
 // startEngine opens the SOCKS5/HTTP listener and returns an engine that
 // sleeps until first used; it sends nothing to Mozilla. It fails for a
 // taken listen address, with no account, or when every account waits for
@@ -76,16 +85,30 @@ func (e *proxyEngine) selection() (proxy.Candidate, string) {
 func (d *Daemon) startEngine() (*proxyEngine, error) {
 	cfg := d.config()
 	// A taken listen address is reported first, whatever the accounts.
-	ln, err := listenTCP(ListenerProxy, cfg.Proxy.Listen)
-	if err != nil {
-		return nil, err
+	// VPN mode closes it, unless the user shares it with other devices
+	// (a non-loopback listen address, such as 0.0.0.0): the user's own choice.
+	// A taken port does not stop the VPN, which needs no listener of its own.
+	var ln net.Listener
+	if vpn := d.noUserProxy.Load(); !vpn || sharedListen(cfg.Proxy.Listen) {
+		var err error
+		if ln, err = listenTCP(ListenerProxy, cfg.Proxy.Listen); err != nil {
+			if !vpn {
+				return nil, err
+			}
+			logx.Warn("the shared proxy did not open; the VPN runs without it listen=%s err=%s", cfg.Proxy.Listen, logx.Err(err))
+		}
+	}
+	closeLn := func() {
+		if ln != nil {
+			_ = ln.Close()
+		}
 	}
 	if d.mgr.Len() == 0 {
-		_ = ln.Close()
+		closeLn()
 		return nil, errNoAccounts
 	}
 	if _, err := d.mgr.Candidate(nil); err != nil {
-		_ = ln.Close()
+		closeLn()
 		return nil, err
 	}
 
@@ -113,10 +136,12 @@ func (d *Daemon) startEngine() (*proxyEngine, error) {
 	socks.Auth = proxy.SOCKSCredentials(cfg.Proxy.Username, cfg.Proxy.Password)
 	socks.Notices = d.notices
 	socks.Conns, socks.Transport = d.conns, engine.currentTransport
-	if socks.Auth == nil && !hostIsLoopbackListen(cfg.Proxy.Listen) {
+	if ln != nil && socks.Auth == nil && !hostIsLoopbackListen(cfg.Proxy.Listen) {
 		logx.Warn("the SOCKS5 proxy is reachable from other devices without a password; set proxy.username and proxy.password listen=%s", cfg.Proxy.Listen)
 	}
-	go proxy.ServeSOCKS(ln, socks)
+	if ln != nil {
+		go proxy.ServeSOCKS(ln, socks)
+	}
 	tunUser, tunPassword := d.tunCredentials()
 	tunSOCKS := proxy.NewSOCKSServer(routed, config.HandshakeTimeout, config.IdleTimeout, tunMaxConnections)
 	tunSOCKS.Auth = proxy.SOCKSCredentials(tunUser, tunPassword)
@@ -127,7 +152,7 @@ func (d *Daemon) startEngine() (*proxyEngine, error) {
 	if err := proxy.WriteIdleStatus(engine.statusFile, proxy.StatusSleeping); err != nil {
 		logx.Warn("writing status file failed path=%s err=%s", engine.statusFile, logx.Err(err))
 	}
-	logx.Info("SOCKS5 proxy started listen=%s transport=%s; it connects to Mozilla when a connection needs it", ln.Addr().String(), engine.transport)
+	logx.Info("SOCKS5 proxy started listen=%s transport=%s; it connects to Mozilla when a connection needs it", engine.listenAddr(), engine.transport)
 	return engine, nil
 }
 
@@ -206,6 +231,7 @@ func (d *Daemon) connectEngine(ctx context.Context, e *proxyEngine) (*proxy.Cont
 	if err != nil {
 		return nil, fmt.Errorf("selecting proxy: %w", err)
 	}
+	proxy.NoteRecommended(selected)
 	// The recommended location has a single server; while that is
 	// avoided, another location's stands in.
 	var fallback func() []proxy.Candidate
@@ -225,7 +251,7 @@ func (d *Daemon) connectEngine(ctx context.Context, e *proxyEngine) (*proxy.Cont
 	// Mozilla has one there, else in Europe.
 	if server == "" && country == "" && warpActive.Load() && !standIn {
 		codes := recommendedFallbackCountries
-		if colo, ok := warp.ColoOf(warp.Default.Info().Colo); ok {
+		if colo, ok := warp.ColoOf(shownEngine().Info().Colo); ok {
 			codes = append([]string{colo.Country}, codes...)
 		}
 		for _, code := range codes {
@@ -307,6 +333,7 @@ func (d *Daemon) connectEngine(ctx context.Context, e *proxyEngine) (*proxy.Cont
 			logx.Warn("saving proxy selection failed path=%s err=%s", d.paths.Selection, logx.Err(err))
 		}
 	}
+	upstream.Auth, upstream.Pass = auth, pass // kept for the next wake (reconnectEngine)
 	e.upstream, e.connected = upstream, true
 	e.idle.mu.Lock()
 	e.selected, e.selectionSource = selected, selectionSource
@@ -324,15 +351,29 @@ func (d *Daemon) connectEngine(ctx context.Context, e *proxyEngine) (*proxy.Cont
 	return controller, nil
 }
 
-// reconnectEngine wakes an engine that was connected before: a new pass
-// and session for the same server (or the one the failover moved to),
+// passReuseLeft is how much validity a kept pass needs for a wake to use
+// it rather than fetch a new one: more than the controller's renewal lead,
+// so the session does not renew it at once.
+const passReuseLeft = 10 * time.Minute
+
+// reconnectEngine wakes an engine that was connected before: a pass (the
+// kept one while it has passReuseLeft, else a new one) and a new session
+// for the same server (or the one the failover moved to),
 // without selecting or measuring again. idle.wakeMu is held.
 func (d *Daemon) reconnectEngine(ctx context.Context, e *proxyEngine) (*proxy.Controller, error) {
-	passCtx, cancel := context.WithTimeout(ctx, proxy.PassRenewTimeout)
-	auth, pass, err := d.pool.AcquirePass(passCtx, e.upstream.Guardian)
-	cancel()
-	if err != nil {
-		return nil, err
+	auth, pass := e.upstream.Auth, e.upstream.Pass
+	if pass == nil || time.Until(pass.ExpiresAt()) < passReuseLeft {
+		passCtx, cancel := context.WithTimeout(ctx, proxy.PassRenewTimeout)
+		var err error
+		auth, pass, err = d.pool.AcquirePass(passCtx, e.upstream.Guardian)
+		cancel()
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		// No Guardian round: where it is filtered, it alone sent the wake
+		// through WARP.
+		logx.Info("reusing the Mozilla pass until it expires proxy_pass_exp=%s", pass.ExpiresAt().Format(time.RFC3339))
 	}
 	if e.upstream.Failover != nil {
 		if selected, _ := e.selection(); selected.Addr != "" && selected.Addr != e.upstream.Server.Addr {
@@ -345,7 +386,9 @@ func (d *Daemon) reconnectEngine(ctx context.Context, e *proxyEngine) (*proxy.Co
 	cfg.Auth, cfg.Pass = auth, pass
 	cfg.Transports = e.wakeTransports()
 	controller, err := proxy.NewController(cfg)
+	e.upstream.Auth, e.upstream.Pass = auth, pass
 	if err != nil {
+		e.upstream.Pass = nil // refused, maybe: the next wake fetches a new one
 		if next, ok := cfg.Failover.Failed(cfg.Location, fallbackList(cfg.Fallback), cfg.Server, err); ok {
 			e.serverSwitched(next)
 		}
@@ -453,7 +496,9 @@ func (d *Daemon) runController(engine *proxyEngine, controller *proxy.Controller
 // stop closes the listener and the upstream sessions; open tunnels end.
 // A wake that finishes afterwards closes its controller (runController).
 func (e *proxyEngine) stop() {
-	_ = e.listener.Close()
+	if e.listener != nil {
+		_ = e.listener.Close()
+	}
 	e.idle.mu.Lock()
 	e.idle.stopped = true
 	c := e.controller
@@ -597,6 +642,11 @@ func (e *proxyEngine) wakeTransports() []string {
 // resetTransport goes back to proxy.transport, on another network.
 func (e *proxyEngine) resetTransport() {
 	if c := e.lastController.Swap(nil); c != nil {
-		c.ResetTransport()
+		c.ResetTransport(e.transport)
+	}
+	// The running one too: lastController is nil after the first change, and
+	// a session reconnected in place since kept the transport it fell back to.
+	if c := e.currentController(); c != nil {
+		c.ResetTransport(e.transport)
 	}
 }

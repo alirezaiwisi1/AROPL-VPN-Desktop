@@ -156,6 +156,24 @@ func shortKeepAlive(t *testing.T) {
 	})
 }
 
+func TestKeepAliveIntervalSelection(t *testing.T) {
+	watched := &watchedConn{}
+	since := time.Unix(1_000, 0)
+	now := since.Add(10 * time.Second)
+	if got := upstreamH2KeepAliveDelay(watched, since, now); got != 0 {
+		t.Fatalf("idle connection should PING now, delay=%s", got)
+	}
+	watched.lastRead.Store(now.Add(-2 * time.Second).UnixNano())
+	want := upstreamKeepAliveInterval - 2*time.Second
+	if got := upstreamH2KeepAliveDelay(watched, since, now); got != want {
+		t.Fatalf("recent inbound data should defer PING by the remaining quiet interval %s, got %s", want, got)
+	}
+	watched.lastRead.Store(now.Add(-upstreamKeepAliveInterval - time.Second).UnixNano())
+	if got := upstreamH2KeepAliveDelay(watched, since, now); got != 0 {
+		t.Fatalf("already-quiet connection should PING now, delay=%s", got)
+	}
+}
+
 // A connection the network stops carrying is found by the keepalive
 // within a few PINGs and closed, so the tunnels waiting on it fail at once
 // (and are retried on a new session) instead of waiting out their CONNECT
@@ -197,6 +215,30 @@ func TestKeepAliveClosesAConnectionTheNetworkStoppedCarrying(t *testing.T) {
 	}
 	if strings.Count(log, "upstream connection lost") != 1 {
 		t.Fatalf("one loss, one line:\n%s", log)
+	}
+}
+
+// PINGs unanswered while the way is down (WARP reconnecting) kill no
+// session; once it is back, a dead connection is closed as before.
+func TestKeepAliveSparesSessionsWhileThePathIsDown(t *testing.T) {
+	shortKeepAlive(t)
+	var down atomic.Bool
+	down.Store(true)
+	SetUpstreamPathDown(down.Load)
+	t.Cleanup(func() { upstreamPathDown.Store(nil) })
+	s, cuttable := watchedH2Session(t)
+	cuttable.cut.Store(true)
+	time.Sleep(6 * upstreamKeepAliveInterval)
+	if !s.IsAlive() {
+		t.Fatal("a session died while the way was down")
+	}
+	down.Store(false)
+	deadline := time.Now().Add(2 * time.Second)
+	for s.IsAlive() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if s.IsAlive() {
+		t.Fatal("the dead connection was not closed once the way was back")
 	}
 }
 

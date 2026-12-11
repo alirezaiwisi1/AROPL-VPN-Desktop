@@ -41,9 +41,17 @@ func TestTransportAdvance(t *testing.T) {
 	if got := h1.fromCurrent(); !reflect.DeepEqual(got, []string{"h2", "h1"}) {
 		t.Fatalf("next wake %v", got)
 	}
-	h1.reset()
+	h1.reset("h1")
 	if h1.current() != "h1" {
 		t.Fatal("not back to the user's")
+	}
+
+	// A wake after HTTP/2 fell back starts at HTTP/1.1 (fromCurrent); on
+	// another network it goes back to HTTP/2, which still falls back.
+	woke := newTransportState([]string{"h1", "h2"})
+	woke.reset("h2")
+	if woke.current() != "h2" || !woke.advance(errProxyHTTP2Unavailable) || woke.current() != "h1" {
+		t.Fatalf("not back to the user's HTTP/2: %v", woke.order)
 	}
 
 	h2 := newTransportState(TransportOrder("h2"))

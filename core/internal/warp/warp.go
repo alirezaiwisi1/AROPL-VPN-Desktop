@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -70,6 +71,30 @@ func Available() bool {
 // gateway, or the network may be gone for a while.
 var restartSteps = []time.Duration{2 * time.Second, 5 * time.Second, 15 * time.Second, 30 * time.Second, time.Minute}
 
+// roundSteps space the rounds in which no way found a gateway (WARP blocked
+// on a connected network): longer at the end, as each round scans for minutes.
+var roundSteps = []time.Duration{2 * time.Second, 5 * time.Second, 15 * time.Second, 30 * time.Second, time.Minute, 5 * time.Minute}
+
+// gool is network.warp_gool: WARP's exit through a second, WireGuard, hop
+// inside the MASQUE tunnel ("--gool"), so it is not in the user's country.
+var gool atomic.Bool
+
+// SetGool sets whether the engine runs gool from its next start, and
+// reports whether that changed.
+func SetGool(on bool) bool { return gool.Swap(on) != on }
+
+// engineArgs are the engine's arguments for a run the way w on addr.
+func engineArgs(addr string, w evasion.Tunnel) []string {
+	// HTTP/2 over TCP: networks that block Mozilla's servers tend to block
+	// QUIC too. Gool's outer hop is MASQUE, so --h2 and the way's own
+	// arguments still apply to it.
+	proto := "--masque"
+	if gool.Load() {
+		proto = "--gool"
+	}
+	return append([]string{proto, "--h2", "--bind", addr}, w.Args...)
+}
+
 // DefaultPort is the engine's SOCKS5 port when it is free; another free
 // one otherwise.
 const DefaultPort = 10830
@@ -100,13 +125,15 @@ const keptLines = 60
 
 // Engine is one running WARP engine.
 type Engine struct {
-	mu      sync.Mutex
-	dir     string
-	addr    string
-	cancel  context.CancelFunc
-	done    chan struct{}
-	ready   atomic.Bool
-	readyCh chan struct{}
+	mu     sync.Mutex
+	dir    string
+	addr   string
+	cancel context.CancelFunc
+	done   chan struct{}
+	ready  atomic.Bool
+	// lostAt is when the engine last had no tunnel: started, or the tunnel
+	// lost (Unix nanoseconds; NotReadyFor).
+	lostAt atomic.Int64
 	// ways are the ways this run of the engine has, and way the index of
 	// the one it runs with now.
 	ways atomic.Pointer[[]evasion.Tunnel]
@@ -158,8 +185,7 @@ func (e *Engine) noteLine(at time.Time, msg string) {
 	if i := strings.Index(msg, "using cloudflare edge "); i >= 0 {
 		e.info.Gateway = strings.TrimSpace(msg[i+len("using cloudflare edge "):])
 	}
-	if i := strings.Index(msg, "masque exit: "); i >= 0 {
-		rest := msg[i+len("masque exit: "):]
+	if rest, ok := exitOf(msg); ok {
 		if j := strings.Index(rest, ", "); j >= 0 {
 			rest = rest[j+2:] // the address is WARP's, not the user's exit
 		}
@@ -184,12 +210,26 @@ func (e *Engine) noteLine(at time.Time, msg string) {
 	}
 }
 
+// exitOf is what follows "masque exit: " or "gool exit: " in msg.
+func exitOf(msg string) (string, bool) {
+	for _, p := range []string{"masque exit: ", "gool exit: "} {
+		if i := strings.Index(msg, p); i >= 0 {
+			return msg[i+len(p):], true
+		}
+	}
+	return "", false
+}
+
 // Default is the process's engine.
 var Default = &Engine{}
 
+// Via is the engine run through Mozilla (StartVia), beside Default: the
+// Telegram calls switch may race the two ways (service.raceWarp).
+var Via = &Engine{}
+
 // onReady runs, in its own goroutine, each time the engine has a tunnel
 // (SetOnReady).
-var onReady atomic.Pointer[func()]
+var onReady atomic.Pointer[func(*Engine)]
 
 // networkLost counts the times the network went away (NoteNetworkLost).
 var networkLost atomic.Uint64
@@ -199,9 +239,10 @@ var networkLost atomic.Uint64
 // kept for a network it does not fit.
 func NoteNetworkLost() { networkLost.Add(1) }
 
-// SetOnReady sets what runs each time the engine has a tunnel: the core
-// keeps the gateway that worked for the network's operator then.
-func SetOnReady(f func()) { onReady.Store(&f) }
+// SetOnReady sets what runs each time an engine has a tunnel, with that
+// engine: the core keeps the gateway that worked for the network's operator
+// then.
+func SetOnReady(f func(*Engine)) { onReady.Store(&f) }
 
 // Way is the name of the way the engine reaches WARP's gateways now
 // (evasion.Tunnel.Name).
@@ -223,9 +264,23 @@ func (e *Engine) Start(dir string) (string, error) { return e.StartWith(dir, "")
 // next ways when no gateway answers. The engine is restarted when it
 // exits, until Stop.
 func (e *Engine) StartWith(dir, first string) (string, error) {
+	return e.start(dir, first, "")
+}
+
+// ViaMozilla is the way of StartVia.
+const ViaMozilla = evasion.ViaMozilla
+
+// StartVia is StartWith one way only: the engine dials its gateways through
+// the SOCKS5 proxy upstream (the core's own to Mozilla, never routed, so no
+// loop). A run started the other way is stopped first.
+func (e *Engine) StartVia(dir, upstream string) (string, error) {
+	return e.start(dir, "", upstream)
+}
+
+func (e *Engine) start(dir, first, upstream string) (string, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.cancel != nil && e.dir == dir {
+	if e.cancel != nil && e.dir == dir && (e.Way() == ViaMozilla) == (upstream != "") {
 		return e.addr, nil
 	}
 	if e.cancel != nil {
@@ -238,26 +293,44 @@ func (e *Engine) StartWith(dir, first string) (string, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	addr, err := pickPort()
+	// Via never takes DefaultPort: Default may be starting beside it, and
+	// pickPort frees the port before the engine binds it.
+	addr, err := pickPort(upstream == "")
 	if err != nil {
 		return "", err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	e.dir, e.addr, e.cancel = dir, addr, cancel
 	e.done = make(chan struct{})
-	e.readyCh = make(chan struct{})
 	e.ready.Store(false)
-	ways := evasion.Tunnels()
+	e.lostAt.Store(time.Now().UnixNano())
+	ways := Ways()
+	if upstream != "" {
+		ways = []evasion.Tunnel{{Name: ViaMozilla, Args: []string{"--upstream", "socks5://" + upstream}}}
+	}
 	start := wayIndex(ways, first)
 	e.ways.Store(&ways)
 	e.way.Store(int32(start))
-	go e.supervise(ctx, bin, dir, addr, ways, start, e.done, e.readyCh)
-	if start > 0 {
+	go e.supervise(ctx, bin, dir, addr, ways, start, e.done)
+	if upstream != "" {
+		logx.Info("WARP through Mozilla: starting the engine socks=%s transport=MASQUE over HTTP/2 (TCP) upstream=socks5://%s", addr, upstream)
+	} else if start > 0 {
 		logx.Info("WARP: starting the engine socks=%s way=%s", addr, ways[start].Name)
 	} else {
 		logx.Info("WARP: starting the engine socks=%s", addr)
 	}
 	return addr, nil
+}
+
+// Ways are the ways the engine tries at its next start: evasion.Tunnels,
+// without IPv6 for gool.
+func Ways() []evasion.Tunnel {
+	ways := evasion.Tunnels()
+	if gool.Load() {
+		// shortcut: gool with -6 is untried, so gool goes without the IPv6 way; add it back once seen working.
+		ways = slices.DeleteFunc(ways, func(w evasion.Tunnel) bool { return w.Name == evasion.IPv6 })
+	}
+	return ways
 }
 
 // Stop ends the engine and waits for it to exit.
@@ -274,7 +347,7 @@ func (e *Engine) stopLocked() {
 	e.cancel()
 	<-e.done
 	e.cancel, e.addr, e.dir = nil, "", ""
-	e.ready.Store(false)
+	e.setReady(false)
 	logx.Info("WARP: engine stopped")
 }
 
@@ -288,41 +361,75 @@ func (e *Engine) Address() string {
 // Ready reports whether the engine has a working tunnel now.
 func (e *Engine) Ready() bool { return e.ready.Load() }
 
-// WaitReady waits until the engine has a working tunnel, or ctx ends.
-func (e *Engine) WaitReady(ctx context.Context) error {
-	e.mu.Lock()
-	ch := e.readyCh
-	e.mu.Unlock()
-	if ch == nil {
-		return errors.New("the WARP engine is not running")
+// setReady says whether the engine has a tunnel, noting when it lost one.
+func (e *Engine) setReady(ready bool) {
+	if e.ready.Swap(ready) && !ready {
+		e.lostAt.Store(time.Now().UnixNano())
 	}
-	select {
-	case <-ch:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+}
+
+// NotReadyFor is how long the engine has been without a tunnel (since it
+// started, or lost the last one); 0 while it has one.
+func (e *Engine) NotReadyFor() time.Duration {
+	if e.Ready() {
+		return 0
+	}
+	return time.Since(time.Unix(0, e.lostAt.Load()))
+}
+
+// errStopped is WaitReady's answer once the engine no longer runs.
+var errStopped = errors.New("the WARP engine is not running")
+
+// WaitReady waits until the engine has a working tunnel now, or ctx ends,
+// or the engine is stopped: a Stop ends it even when StartWith follows
+// (it may look between the two).
+func (e *Engine) WaitReady(ctx context.Context) error {
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		e.mu.Lock()
+		running, done := e.cancel != nil, e.done
+		e.mu.Unlock()
+		if !running {
+			return errStopped
+		}
+		if e.Ready() {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-done: // stopped: a newer run, if any, is looked at above
+		case <-tick.C:
+		}
 	}
 }
 
 // supervise runs the engine, again after each exit, until ctx ends. When
 // no gateway answers one way, the next way is tried at once; when none
 // answers any way, the round starts again after a wait.
-func (e *Engine) supervise(ctx context.Context, bin, dir, addr string, ways []evasion.Tunnel, way int, done, readyCh chan struct{}) {
+func (e *Engine) supervise(ctx context.Context, bin, dir, addr string, ways []evasion.Tunnel, way int, done chan struct{}) {
 	defer close(done)
-	var once sync.Once
-	markReady := func() { once.Do(func() { close(readyCh) }) }
-	tried := 0 // ways tried in this round without a gateway
+	tried := 0  // ways tried in this round without a gateway
+	rounds := 0 // rounds in a row in which no way found a gateway
+	// kept is the way remembered or last ready (0: the first): when it
+	// finds no gateway the first way is next, and kept is skipped for the
+	// rest of the round.
+	kept := way
 	for attempt := 0; ctx.Err() == nil; attempt++ {
+		if !waitNetwork(ctx) {
+			return
+		}
 		e.way.Store(int32(way))
 		started := time.Now()
 		lost := networkLost.Load()
-		end, err := e.run(ctx, bin, dir, addr, ways[way], markReady)
-		e.ready.Store(false)
+		end, err := e.run(ctx, bin, dir, addr, ways[way])
+		e.setReady(false)
 		if ctx.Err() != nil {
 			return
 		}
 		if end.ready {
-			tried = 0
+			tried, rounds, kept = 0, 0, way
 		}
 		if end.noGateway && (networkLost.Load() != lost || netstate.ReportedDown()) {
 			// The network went away during the search: no gateway could
@@ -339,13 +446,19 @@ func (e *Engine) supervise(ctx context.Context, bin, dir, addr string, ways []ev
 		if end.noGateway {
 			tried++
 			next := (way + 1) % len(ways)
+			if kept > 0 && way == kept {
+				next = 0
+			} else if kept > 0 && next == kept {
+				next = (next + 1) % len(ways)
+			}
 			if tried < len(ways) {
 				logx.Warn("WARP: no gateway answers way=%s; trying way=%s", ways[way].Name, ways[next].Name)
 				way, attempt = next, -1
 				continue
 			}
-			tried, way = 0, next
-			wait := restartSteps[min(attempt, len(restartSteps)-1)]
+			tried, way, kept = 0, next, 0
+			rounds++
+			wait := roundSteps[min(rounds-1, len(roundSteps)-1)]
 			logx.Warn("WARP: no gateway answers any way; trying again in %s", wait)
 			select {
 			case <-ctx.Done():
@@ -365,6 +478,26 @@ func (e *Engine) supervise(ctx context.Context, bin, dir, addr string, ways []ev
 		case <-time.After(wait):
 		}
 	}
+}
+
+// networkPoll is how often a run waiting for the phone's network looks again.
+var networkPoll = time.Second
+
+// waitNetwork waits while the phone reports no network: a run then has
+// nothing to reach. False when ctx ends first.
+func waitNetwork(ctx context.Context) bool {
+	if !netstate.ReportedDown() {
+		return true
+	}
+	logx.Info("WARP: waiting for a network before starting the engine again")
+	for netstate.ReportedDown() {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(networkPoll):
+		}
+	}
+	return true
 }
 
 // engineTuning is how every run of the engine is set:
@@ -393,13 +526,10 @@ type runEnd struct {
 
 // run runs the engine once, the way w, and returns when it exits, or once
 // a scan found no gateway that answers (which ends it).
-func (e *Engine) run(ctx context.Context, bin, dir, addr string, w evasion.Tunnel, markReady func()) (runEnd, error) {
+func (e *Engine) run(ctx context.Context, bin, dir, addr string, w evasion.Tunnel) (runEnd, error) {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	// HTTP/2 over TCP: networks that block Mozilla's servers tend to block
-	// QUIC too. The last gateway that worked is tried first.
-	args := append([]string{"--masque", "--h2", "--bind", addr}, w.Args...)
-	cmd := exec.CommandContext(runCtx, bin, args...)
+	cmd := exec.CommandContext(runCtx, bin, engineArgs(addr, w)...)
 	cmd.Dir = dir
 	cmd.Env = engineEnv(bin, append(append([]string{}, engineTuning...), w.Env...)...)
 	hideWindow(cmd)
@@ -415,9 +545,8 @@ func (e *Engine) run(ctx context.Context, bin, dir, addr string, w evasion.Tunne
 	// apps with child processes ended this one.
 	logx.Info("WARP: engine process started pid=%d way=%s", cmd.Process.Pid, w.Name)
 	var end runEnd
-	e.follow(out, func() {
+	e.follow(out, addr, func() {
 		end.ready = true
-		markReady()
 	}, func() {
 		end.noGateway = true
 		cancel()
@@ -440,8 +569,9 @@ func engineEnv(bin string, extra ...string) []string {
 }
 
 // follow reads the engine's log until it ends: the lines that say what
-// happened go to the core's log, the rest to the verbose one.
-func (e *Engine) follow(r io.Reader, markReady, noGateway func()) {
+// happened go to the core's log, the rest to the verbose one. Only the
+// listener on addr is ready: gool opens one of its own on the way.
+func (e *Engine) follow(r io.Reader, addr string, markReady, noGateway func()) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 	for scanner.Scan() {
@@ -455,8 +585,8 @@ func (e *Engine) follow(r io.Reader, markReady, noGateway func()) {
 		// a lost tunnel, and errors. The rest (every address a search
 		// tries) is on the app's WARP page and in the verbose log.
 		switch {
-		case strings.Contains(line, "socks5 server listening"):
-			e.ready.Store(true)
+		case strings.HasSuffix(msg, "socks5 server listening on "+addr):
+			e.setReady(true)
 			markReady()
 			if w := e.Way(); e.way.Load() > 0 {
 				logx.Info("WARP: ready way=%s %s", w, msg)
@@ -464,18 +594,18 @@ func (e *Engine) follow(r io.Reader, markReady, noGateway func()) {
 				logx.Info("WARP: ready %s", msg)
 			}
 			if f := onReady.Load(); f != nil && *f != nil {
-				go (*f)()
+				go (*f)(e)
 			}
 		case strings.Contains(msg, noGatewayLine):
 			logx.Warn("WARP: %s", msg)
 			noGateway()
 		case strings.Contains(line, "tunnel ended"), strings.Contains(line, "reconnecting"):
-			e.ready.Store(false)
+			e.setReady(false)
 			logx.Warn("WARP: %s", msg)
-		case strings.Contains(line, " ERROR "),
+		case strings.Contains(line, " ERROR "), e == Via && strings.Contains(line, " WARN "),
 			strings.Contains(msg, "no usable"), strings.Contains(msg, "deadline reached"):
 			logx.Warn("WARP: %s", msg)
-		case strings.Contains(msg, "selected MASQUE gateway"), strings.Contains(msg, "masque exit:"),
+		case strings.Contains(msg, "selected MASQUE gateway"), strings.Contains(msg, "MASQUE transport:"), strings.Contains(msg, "masque exit:"), strings.Contains(msg, "gool exit:"),
 			strings.Contains(msg, "still works; skipping scan"):
 			logx.Info("WARP: %s", msg)
 		default:
@@ -523,8 +653,12 @@ func stripANSI(s string) string {
 
 // pickPort picks DefaultPort on loopback when it is free, another free
 // port otherwise.
-func pickPort() (string, error) {
-	for _, addr := range []string{fmt.Sprintf("127.0.0.1:%d", DefaultPort), "127.0.0.1:0"} {
+func pickPort(defaultFirst bool) (string, error) {
+	addrs := []string{fmt.Sprintf("127.0.0.1:%d", DefaultPort), "127.0.0.1:0"}
+	if !defaultFirst {
+		addrs = addrs[1:]
+	}
+	for _, addr := range addrs {
 		ln, err := net.Listen("tcp", addr)
 		if err != nil {
 			continue

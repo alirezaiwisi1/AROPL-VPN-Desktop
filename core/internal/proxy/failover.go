@@ -301,7 +301,8 @@ func serverFault(err error) bool {
 		errors.Is(err, context.Canceled) ||
 		errors.Is(err, errRebuildCoolingDown) ||
 		errors.Is(err, ErrNoUsableSession) ||
-		errors.Is(err, errSessionSaturated) {
+		errors.Is(err, errSessionSaturated) ||
+		errors.Is(err, errSessionDraining) {
 		return false
 	}
 	switch FailureCode(err) {

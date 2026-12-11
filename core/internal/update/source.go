@@ -20,7 +20,11 @@ type Source struct {
 }
 
 const packageFile = "package.json"
-const versionPrefix = "# Arman VPN version: "
+
+// versionPrefix is the release's line in SHA256SUMS.txt; oldVersionPrefix
+// is the one releases before the AROPL name wrote.
+const versionPrefix = "# AROPL VPN version: "
+const oldVersionPrefix = "# Arman VPN version: "
 
 func (m *Manager) defaultSource(v string) Source {
 	base := m.baseURL + "v" + v + "/"
@@ -70,7 +74,8 @@ func checkedPackageHash(sums, sig []byte, name, v string) (string, error) {
 	}
 	var signedVersion string
 	for _, line := range strings.Split(string(sums), "\n") {
-		if value, ok := strings.CutPrefix(strings.TrimSpace(line), versionPrefix); ok {
+		line = strings.Replace(strings.TrimSpace(line), oldVersionPrefix, versionPrefix, 1)
+		if value, ok := strings.CutPrefix(line, versionPrefix); ok {
 			if signedVersion != "" {
 				return "", bad("the release's checksum list repeats its version")
 			}

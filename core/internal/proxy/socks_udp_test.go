@@ -23,6 +23,8 @@ type fakeUDPTunnel struct {
 	done   chan struct{}
 	once   sync.Once
 	route  string
+	// deaf takes packets and answers none.
+	deaf atomic.Bool
 }
 
 func newFakeUDPTunnel(target string) *fakeUDPTunnel {
@@ -43,6 +45,9 @@ func (t *fakeUDPTunnel) WritePacket(p []byte) error {
 	case <-t.done:
 		return net.ErrClosed
 	default:
+	}
+	if t.deaf.Load() {
+		return nil
 	}
 	t.in <- append([]byte(t.target+"|"), p...)
 	return nil
@@ -262,6 +267,33 @@ func TestSOCKSUDPKeepsToTheRule(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+// A refused flow tries again with its next packet once WARP takes UDP
+// over (SetWarpUDP), not after udpRefusedWait.
+func TestSOCKSUDPRefusalEndsWhenTheWayChanges(t *testing.T) {
+	opener := &fakeUDPOpener{}
+	server, addr := socksUDPServer(t, opener)
+	var allowed atomic.Bool
+	server.AllowUDP = func(string, string) bool { return allowed.Load() }
+	a := associate(t, addr)
+	replies := recvAll(a)
+	if err := a.Send("peer.example:1400", []byte("1")); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for len(server.Conns.List()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the refusal is not in the list")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	allowed.Store(true)
+	SetWarpUDP(nil, false) // the way UDP goes changed
+	if err := a.Send("peer.example:1400", []byte("2")); err != nil {
+		t.Fatal(err)
+	}
+	expectReply(t, replies, received{"peer.example:1400", "peer.example:1400|2"})
 }
 
 // A tunnel that ended is opened again by a later packet.
@@ -713,4 +745,74 @@ func TestWatchedConnKnowsAnUpload(t *testing.T) {
 	if w.uploading() {
 		t.Fatal("an upload excuses silence for ever")
 	}
+}
+
+// A flow whose tunnel takes packets but stopped answering (a WARP
+// association the far side dropped) gets a new tunnel while the client
+// still sends, instead of staying deaf until it goes quiet.
+func TestSOCKSUDPRecyclesAFlowThatOnlySends(t *testing.T) {
+	oldCheck, oldDead := udpFlowCheck.Load(), udpHalfDead.Load()
+	udpFlowCheck.Store(int64(20 * time.Millisecond))
+	udpHalfDead.Store(int64(100 * time.Millisecond))
+	t.Cleanup(func() { udpFlowCheck.Store(oldCheck); udpHalfDead.Store(oldDead) })
+	opener := &fakeUDPOpener{}
+	_, addr := socksUDPServer(t, opener)
+	a := associate(t, addr)
+	replies := recvAll(a)
+	target := "91.108.56.1:32000"
+	if err := a.Send(target, []byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	expectReply(t, replies, received{target, target + "|hello"})
+	opener.tunnel(target).deaf.Store(true)
+	deadline := time.Now().Add(5 * time.Second)
+	for opener.count.Load() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatal("a send-only flow was never reopened")
+		}
+		_ = a.Send(target, []byte("rtp"))
+		time.Sleep(10 * time.Millisecond)
+	}
+	// The new tunnel carries the replies again.
+	for {
+		_ = a.Send(target, []byte("back"))
+		select {
+		case got := <-replies:
+			if got.from != target {
+				t.Fatalf("got %+v", got)
+			}
+			return
+		case <-time.After(50 * time.Millisecond):
+			if time.Now().After(deadline) {
+				t.Fatal("no reply through the new tunnel")
+			}
+		}
+	}
+}
+
+// A flow that never had a reply (a one-way stream) is left alone.
+func TestSOCKSUDPKeepsAFlowThatNeverHadAReply(t *testing.T) {
+	oldCheck, oldDead := udpFlowCheck.Load(), udpHalfDead.Load()
+	udpFlowCheck.Store(int64(20 * time.Millisecond))
+	udpHalfDead.Store(int64(100 * time.Millisecond))
+	t.Cleanup(func() { udpFlowCheck.Store(oldCheck); udpHalfDead.Store(oldDead) })
+	opener := &deafOpener{}
+	_, addr := socksUDPServer(t, opener)
+	a := associate(t, addr)
+	for end := time.Now().Add(400 * time.Millisecond); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		_ = a.Send("198.51.100.1:5000", []byte("x"))
+	}
+	if got := opener.count.Load(); got != 1 {
+		t.Fatalf("%d tunnels", got)
+	}
+}
+
+type deafOpener struct{ fakeUDPOpener }
+
+func (o *deafOpener) OpenUDP(authority, key string) (UDPTunnel, error) {
+	tunnel, err := o.fakeUDPOpener.OpenUDP(authority, key)
+	if err == nil {
+		tunnel.(*fakeUDPTunnel).deaf.Store(true)
+	}
+	return tunnel, err
 }

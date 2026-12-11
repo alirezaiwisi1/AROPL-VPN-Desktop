@@ -30,6 +30,7 @@ func TestListenTCPReportsAddressInUse(t *testing.T) {
 	if !errors.As(err, &inUse) || inUse.Listener != ListenerProxy || inUse.Address != addr || !IsAddressInUse(err) {
 		t.Fatalf("got %v, want an address-in-use error for %s", err, addr)
 	}
+
 	if err := probeListen(ListenerProxy, addr); !errors.As(err, &inUse) {
 		t.Fatalf("probe: got %v", err)
 	}

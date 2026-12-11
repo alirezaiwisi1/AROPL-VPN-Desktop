@@ -32,6 +32,10 @@ import (
 const (
 	backupInfoName = "backup.json"
 	backupFormat   = 1
+	// backupApp is the app named in backup.json. Backups made before
+	// 1.0.35 name "Arman VPN"; taking a backup in reads no app name, so
+	// those still open.
+	backupApp = "AROPL VPN"
 	// maxBackupSize bounds a backup taken in: accounts and settings are a
 	// few kilobytes.
 	maxBackupSize = 16 << 20
@@ -86,7 +90,7 @@ type backupContents struct {
 
 // backupFileName is the name a backup is saved under.
 func backupFileName(now time.Time) string {
-	return "Arman-VPN-backup-" + now.Format("2006-01-02_15-04-05") + ".zip"
+	return "AROPL-VPN-backup-" + now.Format("2006-01-02_15-04-05") + ".zip"
 }
 
 // writeBackup writes the data folder to w as a zip file.
@@ -97,7 +101,7 @@ func (d *Daemon) writeBackup(w io.Writer) error {
 	}
 	zw := zip.NewWriter(w)
 	info, _ := json.MarshalIndent(backupInfo{
-		App:      "Arman VPN",
+		App:      backupApp,
 		Format:   backupFormat,
 		Version:  version.Current,
 		Created:  time.Now().UTC().Truncate(time.Second),

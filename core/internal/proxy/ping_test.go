@@ -117,7 +117,7 @@ func TestTunnelMeterTimesConnectThroughEachLocation(t *testing.T) {
 	}
 	var tokens []string
 	old := pingSessionDialer
-	pingSessionDialer = func(u *url.URL, token string, _ time.Duration) (proxySession, error) {
+	pingSessionDialer = func(_ context.Context, u *url.URL, token string, _ time.Duration) (proxySession, error) {
 		tokens = append(tokens, token)
 		s, ok := sessions[u.Hostname()]
 		if !ok {

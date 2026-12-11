@@ -25,12 +25,13 @@ import (
 	"golang.org/x/net/proxy"
 
 	"github.com/armanlife/arman-vpn-client/core/internal/egress"
+	"github.com/armanlife/arman-vpn-client/core/internal/logx"
 )
 
 const (
 	queryTimeout = 5 * time.Second
-	minCacheTTL  = 30 * time.Second
 	maxCacheTTL  = 10 * time.Minute
+	noCacheTTL   = -1
 	// defaultTTL applies to answers whose TTL is unknown (DoT and plain DNS
 	// through Go's resolver).
 	defaultTTL = 5 * time.Minute
@@ -43,6 +44,13 @@ const (
 	serversDownFor = time.Minute
 	// systemTTL keeps a system answer briefly: the servers may work again.
 	systemTTL = time.Minute
+	// An answer whose TTL ran out less than maxStale ago is still given when
+	// no fresh one comes within staleAfter (RFC 8767 serve-stale, its 1.8 s
+	// client-response timer and a cap within its 1 to 3 days): on a weak
+	// network a redial to Mozilla must not wait out, or fail on, the DNS of a
+	// name whose address it knew a moment ago.
+	maxStale   = 24 * time.Hour
+	staleAfter = 1800 * time.Millisecond
 )
 
 // iranBlockPageV6 holds the IPv6 addresses of Iran's filtering page (its IPv4
@@ -80,6 +88,16 @@ type Resolver struct {
 	// serversFailed is when the servers last all failed; zero once they
 	// answer again.
 	serversFailed time.Time
+	// refreshing is orStale's fresh lookup of a cache key still running:
+	// the next callers wait for it instead of starting their own.
+	refreshing map[string]*refresh
+}
+
+// refresh is a fresh lookup's answer, set before done is closed.
+type refresh struct {
+	done   chan struct{}
+	result Result
+	err    error
 }
 
 type cacheEntry struct {
@@ -214,31 +232,106 @@ func (r *Resolver) Lookup(ctx context.Context, host string) (Result, error) {
 		return systemLookup(ctx, host)
 	}
 	r.mu.Lock()
-	if entry, ok := r.cache[host]; ok && time.Now().Before(entry.expires) {
-		r.mu.Unlock()
+	entry, cached := r.cache[host]
+	r.mu.Unlock()
+	if cached && time.Now().Before(entry.expires) {
 		return Result{Addrs: entry.addrs, Source: entry.source, Cached: true}, nil
 	}
-	r.mu.Unlock()
-
-	if r.fallback {
-		return r.lookupWithSystem(ctx, host)
-	}
-	result, ttl, err := r.race(ctx, host)
-	if err != nil {
-		if !errors.Is(ctx.Err(), context.Canceled) {
-			// A deadline that ran out is the servers not answering too.
-			err = serversOnlyError{err}
+	return r.orStale(ctx, host, host, entry, cached, func(ctx context.Context) (Result, error) {
+		if r.fallback {
+			return r.lookupWithSystem(ctx, host)
 		}
-		return Result{}, err
+		result, ttl, err := r.race(ctx, host)
+		if err != nil {
+			if !errors.Is(ctx.Err(), context.Canceled) {
+				// A deadline that ran out is the servers not answering too.
+				err = serversOnlyError{err}
+			}
+			return Result{}, err
+		}
+		if ttl, ok := cacheTTL(ttl); ok {
+			r.remember(host, result, ttl)
+		}
+		return result, nil
+	})
+}
+
+// orStale returns fresh's answer, or entry's (cached) once fresh failed or
+// took staleAfter, when its TTL ran out less than maxStale ago. fresh then
+// still runs to its end and caches what it gets; one at a time for key,
+// the cache key: callers meanwhile wait for the same one.
+func (r *Resolver) orStale(ctx context.Context, key, host string, entry cacheEntry, cached bool, fresh func(context.Context) (Result, error)) (Result, error) {
+	if !cached || time.Since(entry.expires) > maxStale {
+		return fresh(ctx)
 	}
-	r.remember(host, result, clampTTL(ttl))
-	return result, nil
+	r.mu.Lock()
+	f := r.refreshing[key]
+	if f == nil {
+		f = &refresh{done: make(chan struct{})}
+		if r.refreshing == nil {
+			r.refreshing = make(map[string]*refresh)
+		}
+		r.refreshing[key] = f
+		go func() {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*queryTimeout)
+			defer cancel()
+			f.result, f.err = fresh(ctx)
+			r.mu.Lock()
+			delete(r.refreshing, key)
+			r.mu.Unlock()
+			close(f.done)
+		}()
+	}
+	r.mu.Unlock()
+	timer := time.NewTimer(staleAfter)
+	defer timer.Stop()
+	why := "no fresh answer within " + staleAfter.String()
+	select {
+	case <-f.done:
+		if f.err == nil {
+			return f.result, nil
+		}
+		why = logx.Err(f.err)
+	case <-timer.C:
+	case <-ctx.Done():
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return Result{}, ctx.Err() // given up on (a race another address won)
+		}
+	}
+	logx.Info("DNS: using the last answer, expired %s ago host=%s why=%s", time.Since(entry.expires).Round(time.Second), logx.Target(host), why)
+	return Result{Addrs: entry.addrs, Source: entry.source + " (stale)", Cached: true}, nil
 }
 
 func (r *Resolver) remember(host string, result Result, ttl time.Duration) {
 	r.mu.Lock()
-	r.cache[host] = cacheEntry{addrs: result.Addrs, source: result.Source, expires: time.Now().Add(ttl)}
+	r.storeLocked(host, cacheEntry{addrs: result.Addrs, source: result.Source, expires: time.Now().Add(ttl)})
 	r.mu.Unlock()
+}
+
+// maxCacheEntries bounds the cache: entries only ever expired, never left it,
+// so a phone that runs for days and looks up thousands of different names
+// (every direct connection of every app) kept all of them.
+const maxCacheEntries = 2048
+
+// storeLocked caches entry under key, making room first when the cache is
+// full: expired entries go, and then any others, so it never holds more than
+// maxCacheEntries. r.mu is held.
+func (r *Resolver) storeLocked(key string, entry cacheEntry) {
+	if _, ok := r.cache[key]; !ok && len(r.cache) >= maxCacheEntries {
+		now := time.Now()
+		for k, e := range r.cache {
+			if !now.Before(e.expires) {
+				delete(r.cache, k)
+			}
+		}
+		for k := range r.cache {
+			if len(r.cache) < maxCacheEntries {
+				break
+			}
+			delete(r.cache, k)
+		}
+	}
+	r.cache[key] = entry
 }
 
 // ipv6Key is a name's cache key for its IPv6 addresses (LookupIPv6).
@@ -258,28 +351,42 @@ func (r *Resolver) LookupIPv6(ctx context.Context, host string) (Result, error) 
 		return result, err
 	}
 	r.mu.Lock()
-	if entry, ok := r.cache[ipv6Key+host]; ok && time.Now().Before(entry.expires) {
-		r.mu.Unlock()
+	entry, cached := r.cache[ipv6Key+host]
+	r.mu.Unlock()
+	if cached && time.Now().Before(entry.expires) {
 		return Result{Addrs: entry.addrs, Source: entry.source, Cached: true}, nil
 	}
-	r.mu.Unlock()
+	return r.orStale(ctx, ipv6Key+host, host, entry, cached, func(ctx context.Context) (Result, error) {
+		return r.lookupIPv6(ctx, host)
+	})
+}
+
+// lookupIPv6 is LookupIPv6 without its cache.
+func (r *Resolver) lookupIPv6(ctx context.Context, host string) (Result, error) {
+	if r.fallback {
+		lookup6 := func(ctx context.Context, host string) (Result, time.Duration, error) {
+			return r.raceWith(ctx, host, func(s server, ctx context.Context, host string) ([]netip.Addr, time.Duration, error) {
+				addrs, ttl, err := s.lookup6(ctx, host)
+				return KeepFamily("ip6", addrs), ttl, err
+			})
+		}
+		keepIPv6 := func(result Result) Result {
+			result.Addrs = KeepFamily("ip6", result.Addrs)
+			return result
+		}
+		return r.lookupWithSystemKey(ctx, host, ipv6Key+host, lookup6, keepIPv6)
+	}
 	result, ttl, err := r.raceWith(ctx, host, server.lookup6)
 	if err != nil {
-		if !r.fallback {
-			if !errors.Is(ctx.Err(), context.Canceled) {
-				// A deadline that ran out is the servers not answering too.
-				err = serversOnlyError{err}
-			}
-			return Result{}, err
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			// A deadline that ran out is the servers not answering too.
+			err = serversOnlyError{err}
 		}
-		system, sysErr := r.system(ctx, host)
-		if sysErr != nil {
-			return Result{}, err
-		}
-		system.Addrs, system.Source = KeepFamily("ip6", system.Addrs), "system (fallback)"
-		return system, nil
+		return Result{}, err
 	}
-	r.remember(ipv6Key+host, result, clampTTL(ttl))
+	if ttl, ok := cacheTTL(ttl); ok {
+		r.remember(ipv6Key+host, result, ttl)
+	}
 	return result, nil
 }
 
@@ -288,6 +395,15 @@ func (r *Resolver) LookupIPv6(ctx context.Context, host string) (Result, error) 
 // from the system is used only when the servers fail: on a filtering network
 // only they can give the real address.
 func (r *Resolver) lookupWithSystem(ctx context.Context, host string) (Result, error) {
+	return r.lookupWithSystemKey(ctx, host, host, r.race, nil)
+}
+
+func (r *Resolver) lookupWithSystemKey(
+	ctx context.Context,
+	host, cacheKey string,
+	lookup func(context.Context, string) (Result, time.Duration, error),
+	filter func(Result) Result,
+) (Result, error) {
 	type answer struct {
 		result Result
 		err    error
@@ -296,13 +412,15 @@ func (r *Resolver) lookupWithSystem(ctx context.Context, host string) (Result, e
 	go func() {
 		// On its own time: though the system answers first, this still tells
 		// whether the servers work, and caches their better answer.
-		result, ttl, err := r.race(context.WithoutCancel(ctx), host)
+		result, ttl, err := lookup(context.WithoutCancel(ctx), host)
 		r.mu.Lock()
 		if err != nil {
 			r.serversFailed = time.Now()
 		} else {
 			r.serversFailed = time.Time{}
-			r.cache[host] = cacheEntry{addrs: result.Addrs, source: result.Source, expires: time.Now().Add(clampTTL(ttl))}
+			if ttl, ok := cacheTTL(ttl); ok {
+				r.storeLocked(cacheKey, cacheEntry{addrs: result.Addrs, source: result.Source, expires: time.Now().Add(ttl)})
+			}
 		}
 		r.mu.Unlock()
 		servers <- answer{result, err}
@@ -326,6 +444,9 @@ func (r *Resolver) lookupWithSystem(ctx context.Context, host string) (Result, e
 		asked = true
 		go func() {
 			result, err := r.system(ctx, host)
+			if filter != nil {
+				result = filter(result)
+			}
 			result.Source = "system (fallback)"
 			system <- answer{result, err}
 		}()
@@ -359,7 +480,7 @@ func (r *Resolver) lookupWithSystem(ctx context.Context, host string) (Result, e
 				continue
 			}
 			if !slices.ContainsFunc(a.result.Addrs, IsBlockPage) {
-				r.remember(host, a.result, systemTTL)
+				r.remember(cacheKey, a.result, systemTTL)
 				return a.result, nil
 			}
 			if serversErr != nil {
@@ -437,11 +558,14 @@ func (e serversOnlyError) Unwrap() error { return e.error }
 
 func (e serversOnlyError) Is(target error) bool { return target == ErrServersOnly }
 
-func clampTTL(ttl time.Duration) time.Duration {
-	if ttl <= 0 {
-		return defaultTTL
+func cacheTTL(ttl time.Duration) (time.Duration, bool) {
+	if ttl == noCacheTTL {
+		return 0, false
 	}
-	return min(maxCacheTTL, max(minCacheTTL, ttl))
+	if ttl <= 0 {
+		ttl = defaultTTL
+	}
+	return min(maxCacheTTL, ttl), true
 }
 
 func systemLookup(ctx context.Context, host string) (Result, error) {
@@ -677,7 +801,7 @@ func Current() *Resolver { return current.Load() }
 // Dial connects through the upstream proxy when one is set, otherwise through
 // the installed resolver.
 func Dial(ctx context.Context, network, address string) (net.Conn, error) {
-	if p := upstream.Load(); p != nil {
+	if p := upstreamFor(ctx); p != nil {
 		return p.dial.DialContext(ctx, network, address)
 	}
 	return Current().DialContext(ctx, network, address)
@@ -687,7 +811,7 @@ func Dial(ctx context.Context, network, address string) (net.Conn, error) {
 // known. Through the upstream proxy only ctx limits it: the proxy reaches the
 // server in its own time, and a slow way there is what it is for.
 func DialWithin(ctx context.Context, wait time.Duration, network, address string) (net.Conn, error) {
-	if p := upstream.Load(); p != nil {
+	if p := upstreamFor(ctx); p != nil {
 		return p.dial.DialContext(ctx, network, address)
 	}
 	return Current().DialWithin(ctx, wait, network, address)
@@ -700,6 +824,24 @@ type upstreamProxy struct {
 }
 
 var upstream atomic.Pointer[upstreamProxy]
+
+// withoutUpstream marks a context whose dials skip the upstream proxy.
+type withoutUpstream struct{}
+
+// WithoutUpstream makes Dial, DialWithin and DialBoth under ctx connect
+// directly though an upstream proxy is set: Mozilla's data, while WARP
+// carries only the control plane.
+func WithoutUpstream(ctx context.Context) context.Context {
+	return context.WithValue(ctx, withoutUpstream{}, true)
+}
+
+// upstreamFor is the upstream proxy the dials under ctx go through; nil for none.
+func upstreamFor(ctx context.Context) *upstreamProxy {
+	if ctx.Value(withoutUpstream{}) != nil {
+		return nil
+	}
+	return upstream.Load()
+}
 
 // proxyForward opens the connection to the upstream proxy itself: a name
 // through the installed resolver, and outside a running TUN.
@@ -834,7 +976,7 @@ func interleave(a, b []netip.Addr) []netip.Addr {
 // upstream proxy, the proxy picks; with the system resolver, Go's dialer
 // tries both versions itself.
 func DialBoth(ctx context.Context, address string) (net.Conn, error) {
-	if p := upstream.Load(); p != nil {
+	if p := upstreamFor(ctx); p != nil {
 		return p.dial.DialContext(ctx, "tcp", address)
 	}
 	r := Current()

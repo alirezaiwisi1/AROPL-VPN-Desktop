@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -652,5 +653,62 @@ func TestResetConnection(t *testing.T) {
 	}
 	if err := got.Validate(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// network.edge takes an IP or a range, but not one of every address.
+func TestValidateEdge(t *testing.T) {
+	for _, edge := range []string{"", "192.0.2.7", "192.0.2.0/24", "0.0.0.0/1", "2001:db8::/32"} {
+		cfg := Default()
+		cfg.Network.Edge = edge
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("edge %q: %v", edge, err)
+		}
+	}
+	for _, edge := range []string{"0.0.0.0/0", "::/0", "not-an-ip"} {
+		cfg := Default()
+		cfg.Network.Edge = edge
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "network.edge") {
+			t.Errorf("edge %q: got %v, want a network.edge error", edge, err)
+		}
+	}
+}
+
+// network.warp_sni is empty or a host name; a scheme, port or option-like
+// value is refused before it reaches the WARP engine's arguments.
+func TestValidateWarpSNI(t *testing.T) {
+	for _, sni := range []string{"", "chatgpt.com"} {
+		cfg := Default()
+		cfg.Network.WarpSNI = sni
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("%q: %v", sni, err)
+		}
+	}
+	for _, sni := range []string{"https://chatgpt.com", "chatgpt.com:443", "chat gpt.com", "-6"} {
+		cfg := Default()
+		cfg.Network.WarpSNI = sni
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "network.warp_sni") {
+			t.Errorf("%q: got %v, want a network.warp_sni error", sni, err)
+		}
+	}
+}
+
+// network.warp_path is read from the settings file and takes auto (or
+// nothing), direct, or mozilla; anything else is refused.
+func TestWarpPath(t *testing.T) {
+	var cfg Config
+	if err := json.Unmarshal([]byte(`{"network":{"warp_always":true,"warp_path":"mozilla"}}`), &cfg); err != nil || cfg.Network.WarpPath != WarpPathMozilla {
+		t.Fatalf("path=%q err=%v", cfg.Network.WarpPath, err)
+	}
+	cfg = Default()
+	for _, path := range []string{"", WarpPathAuto, WarpPathDirect, WarpPathMozilla} {
+		cfg.Network.WarpPath = path
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("%q: %v", path, err)
+		}
+	}
+	cfg.Network.WarpPath = "quic"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("warp_path quic accepted")
 	}
 }

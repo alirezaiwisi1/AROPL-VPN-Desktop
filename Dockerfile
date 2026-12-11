@@ -2,7 +2,7 @@
 # panel). The version baked into the binary is app/pubspec.yaml, the same
 # "major.minor.patch" a release tag vX.Y.Z must name.
 
-ARG GO_VERSION=1.27.2
+ARG GO_VERSION=1.27.4
 # build compiles the core from these sources. prebuilt takes a core built
 # outside, from docker-prebuilt/linux-<arch>/arman-vpn-core: the release
 # workflow does that when it builds with its optional build profile, the

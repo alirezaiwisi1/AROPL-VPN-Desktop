@@ -51,13 +51,13 @@ func (e *WarpError) Reason() string {
 type warpSession struct{}
 
 func (warpSession) OpenTunnel(authority string) (net.Conn, error) {
-	dial := warpDial.Load()
-	if dial == nil {
+	w := warpDial.Load()
+	if w == nil {
 		return nil, &WarpError{errWarpNotReady}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), warpTunnelTimeout)
 	defer cancel()
-	conn, err := (*dial)(ctx, "tcp", authority)
+	conn, err := w.dial(ctx, "tcp", authority)
 	if err != nil {
 		return nil, &WarpError{err}
 	}

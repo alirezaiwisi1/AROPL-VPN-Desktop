@@ -27,6 +27,15 @@ var ErrThisMachine = fmt.Errorf("%w: the proxy does not connect to this machine 
 // directDialTimeout bounds a direct connection.
 const directDialTimeout = 15 * time.Second
 
+// warpRuleDialTimeout bounds a WARP rule's try through WARP, and
+// warpRulePause is how long its connections then go through Mozilla
+// without trying WARP: WARP with a tunnel that carries no TCP made each
+// one wait out the try (15 s for Telegram) before going through Mozilla.
+const (
+	warpRuleDialTimeout = 5 * time.Second
+	warpRulePause       = 30 * time.Second
+)
+
 // pushDirectTimeout bounds the direct try of Google's push server, and
 // pushThroughMozillaFor is how long its connections then go through Mozilla
 // without trying directly again.
@@ -40,6 +49,7 @@ type RouteCounts struct {
 	Proxy   int64 `json:"proxy"`
 	Direct  int64 `json:"direct"`
 	Blocked int64 `json:"blocked"`
+	Warp    int64 `json:"warp"`
 }
 
 // RoutedOpener opens each tunnel through Mozilla's proxy, directly through
@@ -61,11 +71,11 @@ type RoutedOpener struct {
 	// Mozilla; tests replace it.
 	exchange ExchangeFunc
 	dnsNoted atomic.Bool
-	// pushViaMozillaUntil (Unix nanoseconds) is set when Google's push
+	// pushViaMozillaUntil (monoNow) is set when Google's push
 	// server could not be reached directly (openPush).
-	pushViaMozillaUntil      atomic.Int64
-	proxied, direct, blocked atomic.Int64
-	meter                    *trafficMeter
+	pushViaMozillaUntil            atomic.Int64
+	proxied, direct, blocked, warp atomic.Int64
+	meter                          *trafficMeter
 	// closed: the engine stopped, and its clients' UDP associations must end,
 	// so that they ask the next engine.
 	closed atomic.Bool
@@ -125,20 +135,52 @@ func LocalAddress(host string) bool {
 	return ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast()
 }
 
-// warpDial opens a connection through WARP alone while WARP carries the
+// warpWay opens a connection through WARP alone while WARP carries the
 // connections (SetWarpDial); nil otherwise, and the rules that send a
-// connection through WARP send it through Mozilla instead.
-var warpDial atomic.Pointer[func(ctx context.Context, network, address string) (net.Conn, error)]
+// connection through WARP send it through Mozilla instead. ready reports
+// whether WARP has its tunnel now; nil when Mozilla itself goes through
+// WARP, and a WARP site then waits for WARP (dial) instead.
+type warpWay struct {
+	dial  func(ctx context.Context, network, address string) (net.Conn, error)
+	ready func() bool
+}
 
-// SetWarpDial sets how a connection goes through WARP alone; nil while
-// WARP does not carry the connections.
-func SetWarpDial(dial func(ctx context.Context, network, address string) (net.Conn, error)) {
+var warpDial atomic.Pointer[warpWay]
+
+// warpRulePausedUntil (monoNow) is set when a WARP rule's connection failed
+// through WARP; a new WARP dial clears it.
+var warpRulePausedUntil atomic.Int64
+
+// processStart makes monoNow monotonic: a pause measured on the wall clock
+// would last minutes when the phone's clock is set back.
+var processStart = time.Now()
+
+// monoNow is the time since the process started, in nanoseconds.
+func monoNow() int64 { return int64(time.Since(processStart)) }
+
+// onWarpRuleFailed runs (in its own goroutine) after a WARP rule's
+// connection failed through WARP (OnWarpRuleFailed).
+var onWarpRuleFailed atomic.Pointer[func()]
+
+// OnWarpRuleFailed sets what runs after a WARP rule's connection failed
+// through WARP: the service then checks whether WARP still carries TCP.
+func OnWarpRuleFailed(f func()) { onWarpRuleFailed.Store(&f) }
+
+// SetWarpDial sets how a connection goes through WARP alone, and ready
+// whether WARP has its tunnel now; dial nil while WARP does not carry the
+// connections.
+func SetWarpDial(dial func(ctx context.Context, network, address string) (net.Conn, error), ready func() bool) {
+	warpRulePausedUntil.Store(0)
 	if dial == nil {
 		warpDial.Store(nil)
 		return
 	}
-	warpDial.Store(&dial)
+	warpDial.Store(&warpWay{dial: dial, ready: ready})
 }
+
+// WarpCarriesTCP reports whether the routing rules' WARP sites go through
+// WARP now (SetWarpDial).
+func WarpCarriesTCP() bool { return warpDial.Load() != nil }
 
 // decide is where a connection to host goes.
 func (o *RoutedOpener) decide(host string) routing.Action {
@@ -203,7 +245,7 @@ func (o *RoutedOpener) SetRouter(r *routing.Router) { o.router.Store(r) }
 
 // Counts returns the connections by route so far.
 func (o *RoutedOpener) Counts() RouteCounts {
-	return RouteCounts{Proxy: o.proxied.Load(), Direct: o.direct.Load(), Blocked: o.blocked.Load()}
+	return RouteCounts{Proxy: o.proxied.Load(), Direct: o.direct.Load(), Blocked: o.blocked.Load(), Warp: o.warp.Load()}
 }
 
 func (o *RoutedOpener) OpenTunnel(authority string) (net.Conn, error) {
@@ -275,7 +317,7 @@ func Carried(host, port string) bool {
 // through Mozilla on port 443 for pushThroughMozillaFor. ok is false when
 // the connection is to go through Mozilla.
 func (o *RoutedOpener) openPush(authority, clientKey string) (conn net.Conn, ok bool) {
-	if time.Now().UnixNano() < o.pushViaMozillaUntil.Load() {
+	if monoNow() < o.pushViaMozillaUntil.Load() {
 		return nil, false
 	}
 	dial := o.dial
@@ -286,7 +328,7 @@ func (o *RoutedOpener) openPush(authority, clientKey string) (conn net.Conn, ok 
 	defer cancel()
 	conn, err := dial(ctx, "tcp", authority)
 	if err != nil {
-		o.pushViaMozillaUntil.Store(time.Now().Add(pushThroughMozillaFor).UnixNano())
+		o.pushViaMozillaUntil.Store(monoNow() + int64(pushThroughMozillaFor))
 		// Once a run is enough: the network does not change its mind
 		// every ten minutes.
 		logPush := logx.Debug
@@ -303,10 +345,9 @@ func (o *RoutedOpener) openPush(authority, clientKey string) (conn net.Conn, ok 
 
 // OpenTunnelForClient keeps the client affinity of the upstream pool.
 func (o *RoutedOpener) OpenTunnelForClient(authority, clientKey string) (net.Conn, error) {
-	if host, _, err := net.SplitHostPort(authority); err == nil {
+	if host, port, err := net.SplitHostPort(authority); err == nil {
 		switch o.decide(host) {
 		case routing.Direct:
-			o.direct.Add(1)
 			logx.Debug("route direct target=%s", logx.Target(authority))
 			ctx, cancel := context.WithTimeout(context.Background(), directDialTimeout)
 			defer cancel()
@@ -316,13 +357,13 @@ func (o *RoutedOpener) OpenTunnelForClient(authority, clientKey string) (net.Con
 			}
 			conn, err := dial(ctx, "tcp", authority)
 			if errors.Is(err, ErrThisMachine) {
-				o.direct.Add(-1)
 				o.blocked.Add(1)
 				logx.Debug("route blocked: this machine itself target=%s", logx.Target(authority))
 			}
 			if err != nil {
 				return nil, err
 			}
+			o.direct.Add(1)
 			return countRouted(conn, &o.meter.directUp, &o.meter.directDown, RouteDirect), nil
 		case routing.Block:
 			o.blocked.Add(1)
@@ -330,16 +371,28 @@ func (o *RoutedOpener) OpenTunnelForClient(authority, clientKey string) (net.Con
 			return nil, ErrBlockedByRule
 		case routing.Warp:
 			// Through WARP alone while it carries the connections;
-			// through Mozilla otherwise, as if no rule had matched.
-			if dial := warpDial.Load(); dial != nil {
-				ctx, cancel := context.WithTimeout(context.Background(), directDialTimeout)
+			// through Mozilla otherwise, as if no rule had matched. A port
+			// Mozilla does not carry has only WARP: it waits for WARP.
+			w := warpDial.Load()
+			carried := Carried(host, port)
+			if w != nil && carried && w.ready != nil && !w.ready() {
+				logx.Debug("route WARP: WARP has no tunnel now; through Mozilla target=%s", logx.Target(authority))
+				w = nil
+			}
+			if w != nil && (!carried || monoNow() >= warpRulePausedUntil.Load()) {
+				ctx, cancel := context.WithTimeout(context.Background(), warpRuleDialTimeout)
 				defer cancel()
-				conn, err := (*dial)(ctx, "tcp", authority)
+				conn, err := w.dial(ctx, "tcp", authority)
 				if err == nil {
+					o.warp.Add(1)
 					logx.Debug("route WARP target=%s", logx.Target(authority))
 					return countRouted(conn, &o.meter.up, &o.meter.down, RouteWarp), nil
 				}
-				logx.Debug("route WARP failed; through Mozilla target=%s err=%s", logx.Target(authority), logx.Err(err))
+				warpRulePausedUntil.Store(monoNow() + int64(warpRulePause))
+				logx.Info("route WARP failed; WARP rules go through Mozilla for %s target=%s err=%s", warpRulePause, logx.Target(authority), logx.Err(err))
+				if f := onWarpRuleFailed.Load(); f != nil {
+					go (*f)()
+				}
 			}
 		}
 	}

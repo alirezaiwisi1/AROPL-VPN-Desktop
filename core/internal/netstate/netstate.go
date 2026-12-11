@@ -7,6 +7,7 @@ package netstate
 import (
 	"net"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 )
@@ -14,6 +15,9 @@ import (
 // reported is the state the host reported (Report): 0 none, 1 connected,
 // 2 not connected.
 var reported atomic.Int32
+
+// reports counts the host's reports (Report), each a change of network.
+var reports atomic.Uint64
 
 // label names the network by what is known of it beyond this device, its
 // operator (SetLabel), which a mobile network keeps while its local
@@ -37,6 +41,7 @@ func Label() string {
 // report is a change.
 func Report(connected bool) {
 	SetLabel("")
+	reports.Add(1)
 	if connected {
 		reported.Store(1)
 	} else {
@@ -67,7 +72,20 @@ func Connected() bool {
 // interfaces, addresses, and gateways), "" for none, so a change can be
 // noticed by comparing two readings; ok is false where it cannot be read
 // (macOS, Android). It sends nothing.
-func Current() (name string, ok bool) { return current() }
+func Current() (name string, ok bool) { return readCurrent() }
+
+// readCurrent is current; tests replace it.
+var readCurrent = current
+
+// Key names the network for what is kept per network: Current where it can
+// be read, else the count of the host's reports ("report:3"), so a phone's
+// switch is still a new network. ok is Current's.
+func Key() (name string, ok bool) {
+	if name, ok := readCurrent(); ok {
+		return name, true
+	}
+	return "report:" + strconv.FormatUint(reports.Load(), 10), false
+}
 
 // RouteIdentity uses the default routes when available and local addresses
 // otherwise. Tunnel and link-local addresses do not identify the underlying

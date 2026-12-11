@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/armanlife/arman-vpn-client/core/internal/routing"
 )
@@ -395,5 +396,127 @@ func TestRefuseThisMachineOwnInterfaces(t *testing.T) {
 	}
 	if err := refuseThisMachine("tcp", net.JoinHostPort(other, "8080"), nil); err != nil {
 		t.Errorf("%s: got %v, want allowed", other, err)
+	}
+}
+
+// After a WARP rule's connection fails through WARP, the next ones go
+// through Mozilla at once for a while instead of each waiting out WARP.
+func TestRoutedOpenerPausesWarpRuleAfterAFailure(t *testing.T) {
+	o := NewRoutedOpener(&fakeTunnelOpener{})
+	t.Cleanup(o.Close)
+	router, err := routing.New(routing.Config{Warp: []string{"149.154.160.0/20"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.SetRouter(router)
+	var tries atomic.Int32
+	SetWarpDial(func(context.Context, string, string) (net.Conn, error) {
+		tries.Add(1)
+		return nil, errors.New("general SOCKS server failure")
+	}, nil)
+	t.Cleanup(func() { SetWarpDial(nil, nil) })
+	failed := make(chan struct{}, 3)
+	OnWarpRuleFailed(func() { failed <- struct{}{} })
+	t.Cleanup(func() { onWarpRuleFailed.Store(nil) })
+
+	for range 3 {
+		conn, err := o.OpenTunnelForClient("149.154.167.91:443", "127.0.0.1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.Close()
+	}
+	if tries.Load() != 1 {
+		t.Fatalf("WARP tried %d times, want 1", tries.Load())
+	}
+	select { // the service is told, to prove WARP again
+	case <-failed:
+	case <-time.After(time.Second):
+		t.Fatal("OnWarpRuleFailed did not run")
+	}
+	// A new WARP dial (WARP up again) is tried at once.
+	SetWarpDial(func(context.Context, string, string) (net.Conn, error) {
+		tries.Add(1)
+		return nil, errors.New("no")
+	}, nil)
+	conn, err := o.OpenTunnelForClient("149.154.167.91:443", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if tries.Load() != 2 {
+		t.Fatalf("WARP tried %d times after a new dial, want 2", tries.Load())
+	}
+}
+
+// A WARP rule's connection does not wait for a WARP that has no tunnel
+// now: it goes through Mozilla at once, and WARP is tried again as soon as
+// it has one (no pause).
+func TestRoutedOpenerSkipsWarpWithoutTunnel(t *testing.T) {
+	o := NewRoutedOpener(&fakeTunnelOpener{})
+	t.Cleanup(o.Close)
+	router, err := routing.New(routing.Config{Warp: []string{"149.154.160.0/20"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.SetRouter(router)
+	var ready atomic.Bool
+	var tries atomic.Int32
+	SetWarpDial(func(ctx context.Context, _, _ string) (net.Conn, error) {
+		tries.Add(1)
+		if !ready.Load() {
+			<-ctx.Done() // waits for the tunnel, as warpDialer does
+			return nil, ctx.Err()
+		}
+		c, _ := net.Pipe()
+		return c, nil
+	}, ready.Load)
+	t.Cleanup(func() { SetWarpDial(nil, nil) })
+
+	started := time.Now()
+	conn, err := o.OpenTunnelForClient("149.154.167.91:443", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if took := time.Since(started); took > 100*time.Millisecond || tries.Load() != 0 {
+		t.Fatalf("waited %s for WARP without a tunnel (tries=%d)", took, tries.Load())
+	}
+	ready.Store(true)
+	before := o.warp.Load()
+	conn, err = o.OpenTunnelForClient("149.154.167.91:443", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if o.warp.Load() != before+1 {
+		t.Fatal("WARP with its tunnel back was not used")
+	}
+}
+
+// A WARP rule's connection on a port Mozilla does not carry (5222) has only
+// WARP: it is tried through WARP during a pause that sends the others
+// through Mozilla.
+func TestRoutedOpenerWarpRuleOnOtherPortIgnoresThePause(t *testing.T) {
+	o := NewRoutedOpener(&fakeTunnelOpener{})
+	t.Cleanup(o.Close)
+	router, err := routing.New(routing.Config{Warp: []string{"149.154.160.0/20"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.SetRouter(router)
+	SetWarpDial(func(context.Context, string, string) (net.Conn, error) {
+		c, _ := net.Pipe()
+		return c, nil
+	}, nil)
+	t.Cleanup(func() { SetWarpDial(nil, nil) })
+	warpRulePausedUntil.Store(monoNow() + int64(time.Hour))
+	conn, err := o.OpenTunnelForClient("149.154.167.91:5222", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if o.warp.Load() != 1 {
+		t.Fatal("port 5222 went to Mozilla during the pause, which refuses it")
 	}
 }

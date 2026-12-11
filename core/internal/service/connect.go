@@ -12,14 +12,17 @@ import (
 // An explicit connect owns its first wake and one retry within connectWindow.
 // A wake can already try more than one endpoint or transport. With WARP
 // allowed it has connectWindowWarp: the direct try (about 25 s), a WARP
-// search on a new network (up to warpReadyWait), and the connection
-// through WARP. Through WARP alone, or always through it, there is no
-// direct way to fall back on, and it has connectWindowWarpOnly. A wake WARP
-// failed (searching, or its tunnel lost) does not count against the retry:
-// WARP keeps at it within the window.
+// search on a new network, and the connection through WARP. The search
+// goes on across the wakes, through every way (evasion.Tunnels: six, up to
+// 45 s each, seven with the user's server name), so the window holds them
+// all; a network that connects sooner is not held by it. Through WARP
+// alone, or always through it, there is no direct way to fall back on,
+// and it has connectWindowWarpOnly. A wake WARP failed (searching, or its
+// tunnel lost) does not count against the retry: WARP keeps at it within
+// the window.
 var (
 	connectWindow         = time.Minute
-	connectWindowWarp     = 3 * time.Minute
+	connectWindowWarp     = 6 * time.Minute
 	connectWindowWarpOnly = 10 * time.Minute
 )
 
@@ -39,6 +42,7 @@ type connectAttempt struct {
 // up after connectWindow (connectWindowWarp with WARP allowed) unless it
 // reaches Mozilla.
 func (d *Daemon) Connect() {
+	clearWarpFallback(d.config().Network)
 	window := connectWindow
 	switch n := d.config().Network; {
 	case warpOnly(n), warpAlways(n):
@@ -155,7 +159,9 @@ func (d *Daemon) noteConnectFailure(engine *proxyEngine, attempt *connectAttempt
 		d.mu.Unlock()
 		return
 	}
-	if code != proxy.FailureWarp {
+	// WARP still searching, or no network at all (a Wi-Fi to mobile data
+	// switch): the window bounds those, not the retry count.
+	if code != proxy.FailureWarp && code != proxy.FailureNoNetwork {
 		attempt.failures++
 	}
 	done := lasting || attempt.failures >= connectWakeLimit
@@ -175,6 +181,7 @@ func (d *Daemon) failConnect(attempt *connectAttempt, reason string) {
 	d.connectFailure, d.off = reason, true
 	d.mu.Unlock()
 	logx.Warn("connection attempts ended; the proxy is off again reason=%s", reason)
+	d.idleWarp() // as setOn(false) does: an engine with no tunnel stops, not searches on
 	d.RequestRestart()
 }
 

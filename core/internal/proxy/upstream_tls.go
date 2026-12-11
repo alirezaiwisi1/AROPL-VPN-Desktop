@@ -173,8 +173,40 @@ func dialUpstreamTLS(ctx context.Context, proxyURL *url.URL, proxyHost string) (
 	return dialUpstreamTLSFor(ctx, proxyURL, proxyHost, alpnH2)
 }
 
-// dialUpstreamTLSFor is dialUpstreamTLS for proto (alpnH2 or alpnH1).
+// directData sends the connections to Mozilla's servers past the upstream
+// proxy (WARP), which then carries only the control plane (SetDirectData).
+var directData atomic.Bool
+
+// directDataWait is how long a direct connection to Mozilla's server is
+// given, beside WARP, before it goes through WARP too.
+var directDataWait = 5 * time.Second
+
+// SetDirectData sends Mozilla's data directly, not through the upstream proxy.
+func SetDirectData(on bool) { directData.Store(on) }
+
+// DirectData reports whether Mozilla's data goes directly; a dial that did
+// not connect so turns it off.
+func DirectData() bool { return directData.Load() }
+
+// dialUpstreamTLSFor is dialUpstreamTLS for proto (alpnH2 or alpnH1):
+// directly first, past the upstream proxy, while directData is set.
 func dialUpstreamTLSFor(ctx context.Context, proxyURL *url.URL, proxyHost, proto string) (net.Conn, *watchedConn, error) {
+	if directData.Load() && resolver.UpstreamProxy() != "" {
+		direct, cancel := context.WithTimeout(resolver.WithoutUpstream(ctx), directDataWait)
+		conn, raw, err := dialUpstreamTLSOnce(direct, proxyURL, proxyHost, proto)
+		cancel()
+		if err == nil || ctx.Err() != nil {
+			return conn, raw, err
+		}
+		if directData.CompareAndSwap(true, false) {
+			logx.Warn("Mozilla data did not connect directly; it goes through WARP too, as the control plane does proxy=%s err=%s", proxyHost, logx.Err(err))
+		}
+	}
+	return dialUpstreamTLSOnce(ctx, proxyURL, proxyHost, proto)
+}
+
+// dialUpstreamTLSOnce is dialUpstreamTLSFor the way ctx's dials go.
+func dialUpstreamTLSOnce(ctx context.Context, proxyURL *url.URL, proxyHost, proto string) (net.Conn, *watchedConn, error) {
 	name := proxyURL.Hostname()
 	goShake := goHandshakeFor(proto)
 	if upstreamGoTLS.Load() {

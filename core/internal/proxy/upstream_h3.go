@@ -41,6 +41,12 @@ type h3ProxySession struct {
 	closeErr  error
 }
 
+// IsAlive reports whether the QUIC connection is still open, so a dead one
+// is skipped (and rebuilt) before a tunnel waits on it.
+func (s *h3ProxySession) IsAlive() bool {
+	return s.conn != nil && s.conn.Context().Err() == nil
+}
+
 func newH3ProxySession(proxyURL *url.URL, token string, timeout time.Duration) (*h3ProxySession, error) {
 	host := proxyURL.Hostname()
 	portStr := proxyURL.Port()

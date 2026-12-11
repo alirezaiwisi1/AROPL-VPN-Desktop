@@ -49,6 +49,9 @@ type ExitProbeResult struct {
 	ASN         int
 	Latency     time.Duration
 	ProbeHost   string
+	// Warp: Cloudflare's trace said the request came over WARP (warp=on or
+	// plus); its loc is then the WARP user's country, not the exit's.
+	Warp bool
 }
 
 // IP returns the IPv4 address, or the IPv6 address without one.
@@ -105,6 +108,11 @@ func VerifyExit(opener tunnelOpener, timeout time.Duration) (ExitProbeResult, er
 		if place.City == "" && a.err == nil && a.result.City != "" {
 			place.City, place.Network, place.ASN = a.result.City, a.result.Network, a.result.ASN
 		}
+	}
+	// Over WARP (gool's foreign hop too) Cloudflare's loc is the user's own
+	// country by design; the exit's country is what IP databases say.
+	if place.Warp && details.err == nil {
+		place.CountryCode, place.City, place.Network, place.ASN = details.result.CountryCode, details.result.City, details.result.Network, details.result.ASN
 	}
 	place.IPv4, place.IPv6 = a4.result.IPv4, a6.result.IPv6
 	place.Latency = max(a4.result.Latency, a6.result.Latency)
@@ -275,6 +283,7 @@ func parseExitProbeResponse(body []byte) (ExitProbeResult, error) {
 		return ExitProbeResult{}, fmt.Errorf("exit verification response did not contain a valid two-letter country code")
 	}
 	result.IPv4, result.CountryCode = ip, countryCode
+	result.Warp = fields["warp"] == "on" || fields["warp"] == "plus"
 	return result, nil
 }
 

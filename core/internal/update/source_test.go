@@ -144,3 +144,16 @@ func TestManifestSourceRejectsUnsafeURLsAndPaths(t *testing.T) {
 		}
 	}
 }
+
+// A checksum list from before the AROPL name still binds its version.
+func TestOldVersionPrefixStillBinds(t *testing.T) {
+	for v, ok := range map[string]bool{"1.2.3": true, "9.9.9": false} {
+		r := newRelease(t, "1.2.3")
+		r.sign()
+		r.files[SumsFile] = append(r.files[SumsFile], []byte(oldVersionPrefix+v+"\n")...)
+		r.files[SigFile] = []byte(base64.StdEncoding.EncodeToString(ed25519.Sign(r.priv, r.files[SumsFile])))
+		if _, err := checkedPackageHash(r.files[SumsFile], r.files[SigFile], AssetName(r.version), r.version); (err == nil) != ok {
+			t.Fatalf("list signed for %s: err=%v", v, err)
+		}
+	}
+}

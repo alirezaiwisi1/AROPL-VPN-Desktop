@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/net/dns/dnsmessage"
+
 	"github.com/armanlife/arman-vpn-client/core/internal/logx"
 	"github.com/armanlife/arman-vpn-client/core/internal/routing"
 )
@@ -59,12 +61,16 @@ var udpPorts = []PortRange{
 var (
 	warpUDP    atomic.Pointer[func(ctx context.Context, authority string) (UDPTunnel, error)]
 	warpUDPAll atomic.Bool
+	// warpUDPGen counts SetWarpUDP calls: a flow refused before WARP took
+	// UDP over tries again with its next packet, not 30 s later.
+	warpUDPGen atomic.Uint64
 )
 
 // SetWarpUDP sets how UDP goes through WARP, and whether all of it does
 // (all) or only to the ports Mozilla does not carry; nil while WARP does not
 // carry the connections.
 func SetWarpUDP(open func(ctx context.Context, authority string) (UDPTunnel, error), all bool) {
+	defer warpUDPGen.Add(1)
 	warpUDPAll.Store(all)
 	if open == nil {
 		warpUDP.Store(nil)
@@ -344,7 +350,6 @@ func (o *RoutedOpener) OpenUDP(authority, clientKey string) (UDPTunnel, error) {
 	action := o.decide(host)
 	switch action {
 	case routing.Direct:
-		o.direct.Add(1)
 		logx.Debug("route direct target=%s udp", logx.Target(authority))
 		ctx, cancel := context.WithTimeout(context.Background(), directDialTimeout)
 		defer cancel()
@@ -355,19 +360,19 @@ func (o *RoutedOpener) OpenUDP(authority, clientKey string) (UDPTunnel, error) {
 		conn, err := dial(ctx, "udp", authority)
 		if err != nil {
 			if errors.Is(err, ErrThisMachine) {
-				o.direct.Add(-1)
 				o.blocked.Add(1)
 			}
 			return nil, err
 		}
+		o.direct.Add(1)
 		return countedUDPTunnel{UDPTunnel: connUDPTunnel{conn}, up: &o.meter.directUp, down: &o.meter.directDown, route: RouteDirect}, nil
 	case routing.Block:
 		o.blocked.Add(1)
 		logx.Debug("route blocked target=%s udp", logx.Target(authority))
 		return nil, ErrBlockedByRule
 	}
-	o.proxied.Add(1)
 	if port == DNSPort && o.exchange != nil {
+		o.proxied.Add(1)
 		return countedUDPTunnel{UDPTunnel: newDNSUDPTunnel(o.exchange), up: &o.meter.up, down: &o.meter.down, route: RouteVPN}, nil
 	}
 	// Through WARP while it carries the connections: what Mozilla does not
@@ -380,6 +385,7 @@ func (o *RoutedOpener) OpenUDP(authority, clientKey string) (UDPTunnel, error) {
 		defer cancel()
 		tunnel, err := (*open)(ctx, authority)
 		if err == nil {
+			o.warp.Add(1)
 			logx.Debug("route WARP target=%s udp", logx.Target(authority))
 			return countedUDPTunnel{UDPTunnel: tunnel, up: &o.meter.up, down: &o.meter.down, route: RouteWarp}, nil
 		}
@@ -389,6 +395,7 @@ func (o *RoutedOpener) OpenUDP(authority, clientKey string) (UDPTunnel, error) {
 		}
 		logx.Debug("route WARP failed; through Mozilla target=%s udp err=%s", logx.Target(authority), logx.Err(err))
 	}
+	o.proxied.Add(1)
 	if !UDPPortAllowed(port) {
 		return nil, ErrUDPPort
 	}
@@ -434,6 +441,9 @@ func newDNSUDPTunnel(exchange ExchangeFunc) *dnsUDPTunnel {
 func (t *dnsUDPTunnel) ReadPacket(p []byte) (int, error) {
 	select {
 	case reply := <-t.replies:
+		if len(reply) > len(p) {
+			reply = truncatedDNS(reply)
+		}
 		return copy(p, reply), nil
 	case <-t.ctx.Done():
 		return 0, net.ErrClosed
@@ -459,12 +469,56 @@ func (t *dnsUDPTunnel) WritePacket(p []byte) error {
 			logx.Debug("DNS over UDP through the proxy: %s", logx.Err(err))
 			return
 		}
+		if len(reply) > dnsUDPSize(query) {
+			reply = truncatedDNS(reply)
+		}
 		select {
 		case t.replies <- reply:
 		case <-t.ctx.Done():
 		}
 	}()
 	return nil
+}
+
+// dnsUDPSize is the largest answer over UDP the client of query takes: its
+// EDNS size, else 512 (RFC 1035 4.2.1, RFC 6891 6.2.5).
+func dnsUDPSize(query []byte) int {
+	var p dnsmessage.Parser
+	if _, err := p.Start(query); err != nil || p.SkipAllQuestions() != nil || p.SkipAllAnswers() != nil || p.SkipAllAuthorities() != nil {
+		return 512
+	}
+	for {
+		h, err := p.AdditionalHeader()
+		if err != nil {
+			return 512
+		}
+		if h.Type == dnsmessage.TypeOPT {
+			return max(512, int(h.Class))
+		}
+		if p.SkipAdditional() != nil {
+			return 512
+		}
+	}
+}
+
+// truncatedDNS is reply cut to its header and question with TC set, which
+// tells the client to ask again over TCP. What does not parse stays as is.
+func truncatedDNS(reply []byte) []byte {
+	var p dnsmessage.Parser
+	h, err := p.Start(reply)
+	if err != nil {
+		return reply
+	}
+	questions, err := p.AllQuestions()
+	if err != nil {
+		return reply
+	}
+	h.Truncated = true
+	out, err := (&dnsmessage.Message{Header: h, Questions: questions}).Pack()
+	if err != nil {
+		return reply
+	}
+	return out
 }
 
 func (t *dnsUDPTunnel) Close() error {

@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"net"
@@ -10,9 +11,12 @@ import (
 	"time"
 
 	"github.com/armanlife/arman-vpn-client/core/internal/logx"
+	"github.com/armanlife/arman-vpn-client/core/internal/netstate"
 )
 
-const upstreamSessionRetryDelay = 10 * time.Second
+// replenishSteps space the tries to fill a dead slot: the n-th failure in a
+// row waits the n-th step (the last from then on), as redialSteps do.
+var replenishSteps = []time.Duration{10 * time.Second, 30 * time.Second, time.Minute, 2 * time.Minute}
 
 type pooledProxySession struct {
 	mu      sync.Mutex
@@ -60,7 +64,7 @@ func newProxySessionPool(size int, create func() (proxySession, error), setCreat
 				firstErr = err
 			}
 			logx.Warn("creating upstream session failed slot=%d size=%d err=%s", i+1, size, logx.Err(err))
-			continue
+			break // the next slot would wait out the same blocked network; replenishSlot fills it
 		}
 		pool.sessions[i] = newPooledProxySession(session)
 		successes++
@@ -161,9 +165,23 @@ func (p *proxySessionPool) openTunnel(authority, clientKey string) (net.Conn, er
 	}
 
 	start := p.nextSlot(clientKey)
-	var lastErr error
+	// Full slots go last, so one client's tunnels (all of TUN's) spread to
+	// a slot with a free stream.
+	order := make([]int, 0, len(p.sessions))
+	var full []int
 	for i := 0; i < len(p.sessions); i++ {
 		slot := (start + i) % len(p.sessions)
+		if pooled := p.slot(slot); pooled != nil && pooled.saturated() {
+			full = append(full, slot)
+		} else {
+			order = append(order, slot)
+		}
+	}
+	if len(full) > 1 {
+		full = full[:1] // one wait for a stream is enough: the others are full too
+	}
+	var lastErr error
+	for _, slot := range append(order, full...) {
 		pooled := p.slot(slot)
 		if pooled == nil {
 			continue
@@ -181,6 +199,7 @@ func (p *proxySessionPool) openTunnel(authority, clientKey string) (net.Conn, er
 		conn, err := session.OpenTunnel(authority)
 		if err == nil {
 			p.rememberClientSlot(clientKey, start, slot)
+			p.retireDeadSlots()
 			return &pooledTunnelConn{
 				Conn:    conn,
 				release: pooled.release,
@@ -188,6 +207,9 @@ func (p *proxySessionPool) openTunnel(authority, clientKey string) (net.Conn, er
 		}
 		pooled.release()
 		lastErr = err
+		if errors.Is(err, errSessionSaturated) {
+			continue
+		}
 		if !shouldRebuildProxySession(err) {
 			return nil, err
 		}
@@ -198,6 +220,17 @@ func (p *proxySessionPool) openTunnel(authority, clientKey string) (net.Conn, er
 		return nil, lastErr
 	}
 	return nil, ErrNoUsableSession
+}
+
+// retireDeadSlots retires the slots the keepalive found dead, so they are
+// replenished now: one client's tunnels (all of TUN's) only reach its own
+// slot, and the others would stay dead until that one dies too.
+func (p *proxySessionPool) retireDeadSlots() {
+	for i := range p.sessions {
+		if pooled := p.slot(i); pooled != nil && pooled.dead() {
+			p.retireSlot(i, pooled)
+		}
+	}
 }
 
 func (p *proxySessionPool) nextSlot(clientKey string) int {
@@ -293,6 +326,12 @@ func (p *proxySessionPool) retireSlot(i int, expected *pooledProxySession) {
 }
 
 func (p *proxySessionPool) replenishSlot(i int) {
+	failures := 0
+	wait := func() bool {
+		d := replenishSteps[min(failures, len(replenishSteps)-1)]
+		failures++
+		return p.waitOrClosed(d)
+	}
 	for {
 		p.mu.Lock()
 		if p.closed || i < 0 || i >= len(p.sessions) || p.sessions[i] != nil {
@@ -301,10 +340,17 @@ func (p *proxySessionPool) replenishSlot(i int) {
 		}
 		p.mu.Unlock()
 
+		if netstate.ReportedDown() {
+			// No network: nothing to dial over; looked at again later.
+			if !p.waitOrClosed(replenishSteps[0]) {
+				return
+			}
+			continue
+		}
 		session, err := p.create()
 		if err != nil {
 			logx.Warn("replenishing upstream session failed slot=%d err=%s", i+1, logx.Err(err))
-			if !p.waitOrClosed(upstreamSessionRetryDelay) {
+			if !wait() {
 				return
 			}
 			continue
@@ -312,7 +358,7 @@ func (p *proxySessionPool) replenishSlot(i int) {
 		if err := p.applyCurrentToken(session); err != nil {
 			_ = session.Close()
 			logx.Warn("applying renewed token to replenished upstream session failed slot=%d err=%s", i+1, logx.Err(err))
-			if !p.waitOrClosed(upstreamSessionRetryDelay) {
+			if !wait() {
 				return
 			}
 			continue
@@ -359,12 +405,27 @@ func (p *pooledProxySession) acquire() (proxySession, bool) {
 	return p.session, true
 }
 
+// saturated reports whether the slot's session has no free stream.
+func (p *pooledProxySession) saturated() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.session != nil && isSessionSaturated(p.session)
+}
+
 // needsRetire reports whether this slot holds a session that is unusable but
 // has not been retired yet, so the caller can start a replacement.
 func (p *pooledProxySession) needsRetire() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return !p.retired && !p.healthy
+}
+
+// dead reports a slot not retired yet whose session is unusable: marked
+// unhealthy, or seen dead by the keepalive.
+func (p *pooledProxySession) dead() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !p.retired && (!p.healthy || (p.session != nil && !isSessionAlive(p.session)))
 }
 
 func (p *pooledProxySession) release() {

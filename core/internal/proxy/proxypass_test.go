@@ -54,6 +54,37 @@ func TestFetchProxyPassRetriesTransientGuardianFailure(t *testing.T) {
 	}
 }
 
+func TestFetchProxyPassOneGuardianRoundDoesNotRetry(t *testing.T) {
+	var calls atomic.Int32
+	setCoreControlPlane(t, func(r *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return nil, errors.New("connection reset by peer")
+	})
+
+	if _, err := fetchProxyPassCtx(OneGuardianRound(context.Background()), "https://guardian.invalid", "access"); err == nil || calls.Load() != 1 {
+		t.Fatalf("expected one failed round, got calls=%d err=%v", calls.Load(), err)
+	}
+}
+
+// A busy Guardian (HTTP 5xx) answered, so the way to it works: one round
+// does not give up on it and send the user to WARP, which meets the same
+// server.
+func TestFetchProxyPassOneGuardianRoundRetriesServerErrors(t *testing.T) {
+	var calls atomic.Int32
+	pass := coreFixtureJWT(10 * time.Minute)
+	setCoreControlPlane(t, func(r *http.Request) (*http.Response, error) {
+		if calls.Add(1) < 2 {
+			return coreResponse(r, http.StatusServiceUnavailable, "busy", nil), nil
+		}
+		return coreResponse(r, http.StatusOK, `{"token":"`+pass+`"}`, nil), nil
+	})
+
+	got, err := fetchProxyPassCtx(OneGuardianRound(context.Background()), "https://guardian.invalid", "access")
+	if err != nil || got.RawToken != pass || calls.Load() != 2 {
+		t.Fatalf("expected success on the second attempt, got calls=%d err=%v", calls.Load(), err)
+	}
+}
+
 func TestFetchProxyPassDoesNotRetryRegionRefusalBeyondTheDoubledPath(t *testing.T) {
 	var calls atomic.Int32
 	var paths []string
@@ -115,5 +146,45 @@ func TestAcquireUsablePassRefusesExhaustedQuota(t *testing.T) {
 	_, _, err := controller.acquireUsablePass(context.Background())
 	if !errors.Is(err, guardian.ErrQuotaExceeded) || !strings.Contains(err.Error(), "2026-11-01") {
 		t.Fatalf("expected a quota error naming the reset time, got %v", err)
+	}
+}
+
+func TestFetchProxyPassReturnsCancellationDuringRetryWait(t *testing.T) {
+	var calls atomic.Int32
+	started := make(chan struct{}, 1)
+	setCoreControlPlane(t, func(r *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		started <- struct{}{}
+		return coreResponse(r, http.StatusServiceUnavailable, "busy", nil), nil
+	})
+	previousDelay, previousBudget := GuardianRetryInitialDelay, guardianRetryBudget
+	GuardianRetryInitialDelay, guardianRetryBudget = 10*time.Second, time.Minute
+	t.Cleanup(func() {
+		GuardianRetryInitialDelay, guardianRetryBudget = previousDelay, previousBudget
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() {
+		_, err := fetchProxyPassCtx(ctx, "https://guardian.invalid", "access")
+		result <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("Guardian request did not start")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("error = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("retry wait did not stop after cancellation")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("Guardian requests = %d, want 1", got)
 	}
 }

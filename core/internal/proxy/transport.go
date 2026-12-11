@@ -154,12 +154,20 @@ func (t *transportState) worked() {
 	t.mu.Unlock()
 }
 
-// reset goes back to the first transport, the user's choice.
-func (t *transportState) reset() {
+// reset goes back to first, the user's choice: a controller a wake built
+// from fromCurrent has its order starting at the fallback, so it is turned
+// back to start at first. Else (first not in it) to the order's start.
+func (t *transportState) reset(first string) {
 	if t == nil {
 		return
 	}
 	t.mu.Lock()
+	for i, x := range t.order {
+		if x == first {
+			t.order = append(append([]string(nil), t.order[i:]...), t.order[:i]...)
+			break
+		}
+	}
 	t.at, t.strikes = 0, 0
 	t.mu.Unlock()
 }

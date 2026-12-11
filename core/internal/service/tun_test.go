@@ -2,12 +2,14 @@ package service
 
 import (
 	"encoding/json"
+	"net"
 	"net/http"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/armanlife/arman-vpn-client/core/internal/config"
+	"github.com/armanlife/arman-vpn-client/core/internal/proxy"
 )
 
 // status is the TUN's state as GET /api/status reports it.
@@ -96,5 +98,26 @@ func TestTheRefusedProgramShowsWhileTheTUNRuns(t *testing.T) {
 	d.SetTunStatus(TunStatus{State: TunOn})
 	if s := status(t, d); s.RefusedUDP != "" {
 		t.Fatalf("the TUN off kept %q", s.RefusedUDP)
+	}
+}
+
+// hev-socks5-tunnel connects to the TUN listener (its address goes into the
+// phone's tun2socks configuration) from proxy.TunClientKey, the client the
+// connection test opens its tunnels as: else the test measures another
+// connection than the apps'.
+func TestTunListenerClientIsTunClientKey(t *testing.T) {
+	d := newTestDaemon(t)
+	addr, _, _, err := d.OpenTunListener()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(d.CloseTunListener)
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if host, _, _ := net.SplitHostPort(c.LocalAddr().String()); host != proxy.TunClientKey {
+		t.Fatalf("the TUN's connections come from %s, the connection test uses %s", host, proxy.TunClientKey)
 	}
 }
