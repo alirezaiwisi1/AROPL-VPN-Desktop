@@ -42,7 +42,7 @@ func (d *Daemon) provisionWarp() {
 	if !evasion.Prepares() || (!warpWanted(n) && !warpOnly(n)) {
 		return
 	}
-	if warp.HasIdentity(warpDir) || warp.Default.Address() != "" {
+	if warp.HasIdentity(warpDir()) || warp.Default.Address() != "" {
 		return
 	}
 	p := &d.warpProvision
@@ -67,7 +67,7 @@ func (d *Daemon) provisionWarp() {
 	}()
 
 	register := func(ctx context.Context, upstream string) error {
-		return warp.Register(ctx, warpDir, upstream)
+		return warp.Register(ctx, warpDir(), upstream)
 	}
 	how, err := evasion.Prepare(ctx, register, d.proxyURL())
 	switch {

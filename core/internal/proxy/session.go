@@ -10,6 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/net/http2"
 )
 
 const (
@@ -20,6 +22,10 @@ const (
 var (
 	errProxySessionUnhealthy = errors.New("upstream proxy session became unhealthy")
 	ErrNoUsableSession       = errors.New("no usable upstream proxy session")
+	// errSessionDraining is a session the server closes gracefully (GOAWAY
+	// NO_ERROR, a connection rotation): it is rebuilt, but not blamed on the
+	// server.
+	errSessionDraining = errors.New("upstream proxy session is draining")
 )
 
 // upstreamRoots replaces the system certificate roots for upstream TLS
@@ -40,6 +46,36 @@ type tunnelOpener interface {
 // when the implementation can provide session affinity.
 type clientAffinityTunnelOpener interface {
 	OpenTunnelForClient(authority, clientKey string) (net.Conn, error)
+}
+
+// proxySessionSaturationChecker is implemented by sessions that can tell
+// that every stream they may open is in use.
+type proxySessionSaturationChecker interface {
+	saturated() bool
+}
+
+func isSessionSaturated(session proxySession) bool {
+	checker, ok := session.(proxySessionSaturationChecker)
+	return ok && checker.saturated()
+}
+
+// proxySessionDrainChecker is implemented by sessions that can tell a
+// graceful close (errSessionDraining) from a dead connection.
+type proxySessionDrainChecker interface {
+	draining() bool
+}
+
+func isSessionDraining(session proxySession) bool {
+	checker, ok := session.(proxySessionDrainChecker)
+	return ok && checker.draining()
+}
+
+// refusedStream reports an RST_STREAM REFUSED_STREAM: the server did not
+// process the request, so it may be retried on the same session (RFC 9113
+// 8.7).
+func refusedStream(err error) bool {
+	var streamErr http2.StreamError
+	return errors.As(err, &streamErr) && streamErr.Code == http2.ErrCodeRefusedStream
 }
 
 type proxySessionTokenUpdater interface {
@@ -186,7 +222,7 @@ func (e *proxyConnectHTTPError) Redacted() string {
 }
 
 func shouldRebuildProxySession(err error) bool {
-	if errors.Is(err, errSessionSaturated) {
+	if errors.Is(err, errSessionSaturated) || refusedStream(err) {
 		return false
 	}
 	if errors.Is(err, errProxySessionUnhealthy) {

@@ -1038,6 +1038,16 @@ class AppLocalizationsFa extends AppLocalizations {
   String get tlsFragmentRecordHint => 'نام سرور در دو تکه TLS';
 
   @override
+  String get warpSni => 'SNI دلخواه برای WARP (MASQUE)';
+
+  @override
+  String get warpSniHint => 'مثلا chatgpt.com — خالی = پیش‌فرض';
+
+  @override
+  String get warpSniInvalid =>
+      'باید یک نام میزبان مثل chatgpt.com باشد: حروف، رقم، نقطه و خط تیره، بدون https://، پورت یا فاصله.';
+
+  @override
   String get tlsFragmentOffHint => 'اتصال عادی TLS';
 
   @override

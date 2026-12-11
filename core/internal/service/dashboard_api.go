@@ -117,6 +117,9 @@ type AccountView struct {
 type StatusView struct {
 	State engineState `json:"state"`
 	Proxy *proxyView  `json:"proxy,omitempty"`
+	// Confirmed is the one "connected" rule (confirmed) the app, the
+	// notification and the widget show.
+	Confirmed bool `json:"confirmed,omitempty"`
 	// Selection is the chosen location even while the proxy is off:
 	// proxy.country ("" recommended, "fastest", or a country), and
 	// SelectionName the server list's name for a country.
@@ -252,7 +255,7 @@ func (d *Daemon) StatusView() (StatusView, error) {
 		selected, source := engine.selection()
 		view.Proxy = &proxyView{
 			SleepingSince:   engine.asleepSince(),
-			Listen:          engine.listener.Addr().String(),
+			Listen:          engine.listenAddr(),
 			Upstream:        selected.Addr,
 			CountryCode:     selected.CountryCode,
 			CountryName:     selected.CountryName,
@@ -263,7 +266,9 @@ func (d *Daemon) StatusView() (StatusView, error) {
 			LoginRequired:   cfg.Proxy.Username != "",
 		}
 		view.ExitMismatch = exitMismatch(engine.cfg.Proxy, selected, view.Exit)
-		if at, code, err := engine.wakeFailure(); err != nil {
+		at, code, err := engine.wakeFailure()
+		view.Confirmed = confirmed(view.State.Phase, view.ConnectPending, view.ConnectFailure, view.NoNetwork, view.LastTest, engine.startedAt, view.NetworkChangedAt, at, err)
+		if err != nil {
 			view.Proxy.WakeError, view.Proxy.WakeFailedAt = err.Error(), at
 			view.Proxy.WakeErrorCode = code
 			if hint := proxy.GuardianFailureHint(err); hint != "" {
@@ -610,6 +615,9 @@ func (s *dashboardServer) handleLocationPing(w http.ResponseWriter, r *http.Requ
 	)
 	encoder := json.NewEncoder(w)
 	emit := func(v any) {
+		if ctx.Err() != nil {
+			return
+		}
 		if !started {
 			w.Header().Set("Content-Type", "application/x-ndjson")
 			w.Header().Set("Cache-Control", "no-store")
@@ -632,6 +640,9 @@ func (s *dashboardServer) handleLocationPing(w http.ResponseWriter, r *http.Requ
 		}
 	}
 	pings, pingedAt, err := s.d.PingAll(ctx, in.Codes, in.Fresh, progress)
+	if ctx.Err() != nil {
+		return
+	}
 	result := map[string]any{"locations": pings, "pinged_at": pingedAt, "target": proxy.PingTarget}
 	switch {
 	case err != nil && !started:
@@ -1084,6 +1095,13 @@ func respondResult(w http.ResponseWriter, err error) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+// sharedListen reports whether addr is a valid listen address other devices
+// can reach (0.0.0.0, a LAN address): not loopback.
+func sharedListen(addr string) bool {
+	_, _, err := net.SplitHostPort(addr)
+	return err == nil && !hostIsLoopbackListen(addr)
+}
+
 func hostIsLoopbackListen(addr string) bool {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -1109,4 +1127,7 @@ type WarpStatus struct {
 	// Starting: a connection waits for WARP to come up (a search on a new
 	// network can take a minute or two).
 	Starting bool `json:"starting,omitempty"`
+	// Always: "always through WARP" is chosen (network.warp_always, not
+	// WARP alone): the home screen's Telegram calls switch is on.
+	Always bool `json:"always,omitempty"`
 }

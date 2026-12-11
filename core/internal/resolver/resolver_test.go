@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -45,6 +46,10 @@ func answerFor(t *testing.T, query []byte, ip [4]byte, ttl uint32) []byte {
 }
 
 func startDoH(t *testing.T, ip [4]byte, hits *atomic.Int32) string {
+	return startDoHWithTTL(t, ip, 120, hits)
+}
+
+func startDoHWithTTL(t *testing.T, ip [4]byte, ttl uint32, hits *atomic.Int32) string {
 	t.Helper()
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.Header.Get("Content-Type") != dohContentType || r.URL.Path != "/dns-query" {
@@ -54,7 +59,7 @@ func startDoH(t *testing.T, ip [4]byte, hits *atomic.Int32) string {
 		hits.Add(1)
 		body, _ := io.ReadAll(r.Body)
 		w.Header().Set("Content-Type", dohContentType)
-		_, _ = w.Write(answerFor(t, body, ip, 120))
+		_, _ = w.Write(answerFor(t, body, ip, ttl))
 	}))
 	t.Cleanup(srv.Close)
 	old := newDoHClient
@@ -130,6 +135,110 @@ func TestDoHLookupAndCache(t *testing.T) {
 	res, err = r.Lookup(context.Background(), "us.m1.fastly-masque.net")
 	if err != nil || !res.Cached || hits.Load() != 1 {
 		t.Fatalf("second lookup should be cached: %+v %v hits=%d", res, err, hits.Load())
+	}
+}
+
+func TestDoHZeroTTLIsNotCached(t *testing.T) {
+	var hits atomic.Int32
+	url := startDoHWithTTL(t, [4]byte{23, 235, 42, 1}, 0, &hits)
+	r, err := New([]string{url}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		res, err := r.Lookup(context.Background(), "zero-ttl.example")
+		if err != nil || res.Cached {
+			t.Fatalf("zero-TTL response should not be cached: %+v %v", res, err)
+		}
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("zero-TTL lookup hit upstream %d times, want 2", hits.Load())
+	}
+}
+
+func TestParseAnswerUsesTheShortestCNAMEAndAddressTTL(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		cnameTTL   uint32
+		addressTTL uint32
+		want       time.Duration
+	}{
+		{name: "alias expires first", cnameTTL: 5, addressTTL: 60, want: 5 * time.Second},
+		{name: "zero TTL", cnameTTL: 0, addressTTL: 60, want: noCacheTTL},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			qname := dnsmessage.MustNewName("alias.example.")
+			target := dnsmessage.MustNewName("target.example.")
+			msg := dnsmessage.Message{
+				Header:    dnsmessage.Header{Response: true},
+				Questions: []dnsmessage.Question{{Name: qname, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}},
+				Answers: []dnsmessage.Resource{
+					{Header: dnsmessage.ResourceHeader{Name: qname, Type: dnsmessage.TypeCNAME, Class: dnsmessage.ClassINET, TTL: tc.cnameTTL}, Body: &dnsmessage.CNAMEResource{CNAME: target}},
+					{Header: dnsmessage.ResourceHeader{Name: target, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: tc.addressTTL}, Body: &dnsmessage.AResource{A: [4]byte{203, 0, 113, 7}}},
+				},
+			}
+			body, err := msg.Pack()
+			if err != nil {
+				t.Fatal(err)
+			}
+			addrs, ttl, err := parseAnswer(body, dnsmessage.TypeA)
+			if err != nil || len(addrs) != 1 || ttl != tc.want {
+				t.Fatalf("parseAnswer = %v, %v, %v; want one address and TTL %v", addrs, ttl, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestCacheExpirationAndConcurrentHits(t *testing.T) {
+	srv := &fakeServer{addr: "203.0.113.10", ttl: time.Second}
+	r := &Resolver{servers: []server{srv}, cache: make(map[string]cacheEntry)}
+	if _, err := r.Lookup(context.Background(), "cache.example"); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	entry := r.cache["cache.example"]
+	remaining := time.Until(entry.expires)
+	entry.expires = time.Now().Add(-time.Second)
+	r.cache["cache.example"] = entry
+	r.mu.Unlock()
+	if remaining <= 0 || remaining > time.Second {
+		t.Fatalf("cached for %s, want no longer than the one-second DNS TTL", remaining)
+	}
+	if res, err := r.Lookup(context.Background(), "cache.example"); err != nil || res.Cached {
+		t.Fatalf("expired entry should trigger a fresh lookup: %+v %v", res, err)
+	}
+
+	const callers = 16
+	results := make(chan error, callers)
+	for range callers {
+		go func() {
+			res, err := r.Lookup(context.Background(), "cache.example")
+			if err == nil && !res.Cached {
+				err = errors.New("warm concurrent lookup missed the cache")
+			}
+			results <- err
+		}()
+	}
+	for range callers {
+		if err := <-results; err != nil {
+			t.Error(err)
+		}
+	}
+	if srv.hits.Load() != 2 {
+		t.Fatalf("upstream received %d lookups; want 2 (one per cache fill)", srv.hits.Load())
+	}
+}
+
+func TestFailedLookupIsNotCached(t *testing.T) {
+	srv := &fakeServer{}
+	r := &Resolver{servers: []server{srv}, cache: make(map[string]cacheEntry)}
+	if _, err := r.Lookup(context.Background(), "retry.example"); err == nil {
+		t.Fatal("expected the first lookup to fail")
+	}
+	srv.addr = "203.0.113.11"
+	res, err := r.Lookup(context.Background(), "retry.example")
+	if err != nil || res.Cached || srv.hits.Load() != 2 {
+		t.Fatalf("retry after failure: %+v %v, upstream hits=%d", res, err, srv.hits.Load())
 	}
 }
 
@@ -269,6 +378,7 @@ func TestDialWithinLimitsTheConnection(t *testing.T) {
 type fakeServer struct {
 	delay time.Duration
 	addr  string
+	ttl   time.Duration
 	hits  atomic.Int32
 }
 
@@ -282,7 +392,11 @@ func (f *fakeServer) lookup(ctx context.Context, _ string) ([]netip.Addr, time.D
 	if f.addr == "" {
 		return nil, 0, errors.New("blocked")
 	}
-	return []netip.Addr{netip.MustParseAddr(f.addr)}, time.Minute, nil
+	ttl := f.ttl
+	if ttl == 0 {
+		ttl = time.Minute
+	}
+	return []netip.Addr{netip.MustParseAddr(f.addr)}, ttl, nil
 }
 
 // lookup6 answers the fake's address when it is an IPv6 one.
@@ -361,11 +475,40 @@ func TestABlockPageWaitsForTheServers(t *testing.T) {
 		t.Fatalf("got %+v %v", res, err)
 	}
 	if asked.Load() != 1 {
-		t.Fatalf("the system was asked %d times", asked.Load())
+		t.Fatalf("system was asked %d times; want 1", asked.Load())
+	}
+}
+
+func TestSlowServersDoNotHoldIPv6SystemsAnswer(t *testing.T) {
+	var asked atomic.Int32
+	srv := &fakeServer{delay: 1500 * time.Millisecond, addr: "203.0.113.1"}
+	r := withFakes(srv, "203.0.113.9", &asked)
+	r.system = func(context.Context, string) (Result, error) {
+		asked.Add(1)
+		return Result{Addrs: []netip.Addr{
+			netip.MustParseAddr("203.0.113.9"),
+			netip.MustParseAddr("2001:db8::9"),
+		}, Source: "system"}, nil
 	}
 
-	r = withFakes(&fakeServer{delay: 1200 * time.Millisecond}, "10.10.34.35", &asked)
-	res, err = r.Lookup(context.Background(), "blocked.example")
+	start := time.Now()
+	res, err := r.LookupIPv6(context.Background(), "v6.example")
+	if err != nil || len(res.Addrs) != 1 || res.Addrs[0] != netip.MustParseAddr("2001:db8::9") || res.Source != "system (fallback)" {
+		t.Fatalf("IPv6 fallback = %+v, %v", res, err)
+	}
+	if took := time.Since(start); took < systemAfter || took > systemAfter+time.Second {
+		t.Fatalf("IPv6 fallback took %s; want the systemAfter path", took)
+	}
+	res, err = r.LookupIPv6(context.Background(), "v6.example")
+	if err != nil || !res.Cached || len(res.Addrs) != 1 || asked.Load() != 1 {
+		t.Fatalf("cached IPv6 fallback = %+v, %v; system requests=%d", res, err, asked.Load())
+	}
+}
+
+func TestSystemBlockPageFallbackIsNotCached(t *testing.T) {
+	var asked atomic.Int32
+	r := withFakes(&fakeServer{delay: 1200 * time.Millisecond}, "10.10.34.35", &asked)
+	res, err := r.Lookup(context.Background(), "blocked.example")
 	if err != nil || res.Addrs[0].String() != "10.10.34.35" {
 		t.Fatalf("got %+v %v", res, err)
 	}
@@ -417,5 +560,165 @@ func TestServersOnlyFailure(t *testing.T) {
 	cancel()
 	if _, err := failing(false, nil).Lookup(ctx, "a.example"); errors.Is(err, ErrServersOnly) {
 		t.Fatalf("cancelled: %v", err)
+	}
+}
+
+// The cache keeps no more than maxCacheEntries: expired entries go first, a
+// fresh one stays, and an existing name is replaced in place.
+func TestCacheIsBounded(t *testing.T) {
+	r := &Resolver{cache: make(map[string]cacheEntry)}
+	addr := []netip.Addr{netip.MustParseAddr("192.0.2.1")}
+	result := Result{Addrs: addr, Source: "test"}
+
+	for i := range maxCacheEntries {
+		r.remember(fmt.Sprintf("old%d.example", i), result, -time.Minute) // already expired
+	}
+	if len(r.cache) != maxCacheEntries {
+		t.Fatalf("%d entries, want %d", len(r.cache), maxCacheEntries)
+	}
+	r.remember("fresh.example", result, time.Minute)
+	if len(r.cache) > maxCacheEntries {
+		t.Fatalf("%d entries after the cache was full, want at most %d", len(r.cache), maxCacheEntries)
+	}
+	if _, ok := r.cache["fresh.example"]; !ok {
+		t.Fatal("the new entry was not kept")
+	}
+	if len(r.cache) != 1 {
+		t.Errorf("%d entries, want only the fresh one once the expired ones left", len(r.cache))
+	}
+
+	// Full of entries that are all still valid: one makes room, the new
+	// entry is kept, and the size holds.
+	for i := range 3 * maxCacheEntries {
+		r.remember(fmt.Sprintf("live%d.example", i), result, time.Hour)
+		if len(r.cache) > maxCacheEntries {
+			t.Fatalf("%d entries after %d lookups, want at most %d", len(r.cache), i+1, maxCacheEntries)
+		}
+	}
+	last := fmt.Sprintf("live%d.example", 3*maxCacheEntries-1)
+	if _, ok := r.cache[last]; !ok {
+		t.Error("the newest entry was dropped")
+	}
+
+	// A name already cached is replaced, and evicts nothing.
+	n := len(r.cache)
+	r.remember(last, Result{Addrs: addr, Source: "again"}, time.Hour)
+	if len(r.cache) != n || r.cache[last].source != "again" {
+		t.Errorf("replacing a cached name changed the cache: %d entries, source %q", len(r.cache), r.cache[last].source)
+	}
+}
+
+// After a network change the DNS-over-HTTPS servers' idle connections go
+// (CloseIdle): the next query opens one on the new network.
+func TestCloseIdleOpensANewConnection(t *testing.T) {
+	var conns atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", dohContentType)
+		_, _ = w.Write(answerFor(t, body, [4]byte{192, 0, 2, 7}, 120))
+	}))
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			conns.Add(1)
+		}
+	}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	old := newDoHClient
+	newDoHClient = srv.Client
+	t.Cleanup(func() { newDoHClient = old })
+	r, err := New([]string{srv.URL + "/dns-query"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range []string{"a.example", "b.example"} {
+		if _, err := r.Lookup(context.Background(), host); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if conns.Load() != 1 {
+		t.Fatalf("connections before the change: %d", conns.Load())
+	}
+	r.CloseIdle()
+	if _, err := r.Lookup(context.Background(), "c.example"); err != nil {
+		t.Fatal(err)
+	}
+	if conns.Load() != 2 {
+		t.Fatalf("connections after CloseIdle: %d, want 2", conns.Load())
+	}
+}
+
+// An expired answer is still given when the servers fail or are slow
+// (serve-stale), and the slow fresh answer replaces it once it comes; one
+// expired longer than maxStale is not.
+func TestExpiredAnswerIsUsedWhenNoFreshOneComesInTime(t *testing.T) {
+	srv := &fakeServer{}
+	r := &Resolver{servers: []server{srv}, cache: make(map[string]cacheEntry)}
+	expired := func(ago time.Duration) {
+		r.mu.Lock()
+		r.cache["stale.example"] = cacheEntry{addrs: []netip.Addr{netip.MustParseAddr("203.0.113.20")}, source: "fake", expires: time.Now().Add(-ago)}
+		r.mu.Unlock()
+	}
+
+	expired(time.Hour)
+	res, err := r.Lookup(context.Background(), "stale.example")
+	if err != nil || !res.Cached || res.Addrs[0].String() != "203.0.113.20" {
+		t.Fatalf("servers failing: got %+v %v, want the expired answer", res, err)
+	}
+
+	srv.addr, srv.delay = "203.0.113.21", staleAfter+time.Second
+	start := time.Now()
+	res, err = r.Lookup(context.Background(), "stale.example")
+	if err != nil || res.Addrs[0].String() != "203.0.113.20" || time.Since(start) > staleAfter+500*time.Millisecond {
+		t.Fatalf("slow servers: got %+v %v after %s, want the expired answer after %s", res, err, time.Since(start), staleAfter)
+	}
+	time.Sleep(1500 * time.Millisecond)
+	if res, err := r.Lookup(context.Background(), "stale.example"); err != nil || res.Addrs[0].String() != "203.0.113.21" {
+		t.Fatalf("after the slow answer came: got %+v %v, want it cached", res, err)
+	}
+
+	srv.addr, srv.delay = "", 0
+	expired(maxStale + time.Minute)
+	if res, err := r.Lookup(context.Background(), "stale.example"); err == nil {
+		t.Fatalf("an answer expired past maxStale was used: %+v", res)
+	}
+}
+
+// Callers of an expired name while its fresh lookup still runs wait for
+// that one: on a weak network each retry started another lookup on every
+// server.
+func TestExpiredNameIsLookedUpOnceAtATime(t *testing.T) {
+	srv := &fakeServer{addr: "203.0.113.21", delay: staleAfter + 500*time.Millisecond}
+	r := &Resolver{servers: []server{srv}, cache: make(map[string]cacheEntry)}
+	r.cache["stale.example"] = cacheEntry{addrs: []netip.Addr{netip.MustParseAddr("203.0.113.20")}, source: "fake", expires: time.Now().Add(-time.Hour)}
+	var wg sync.WaitGroup
+	for range 5 {
+		wg.Go(func() {
+			if res, err := r.Lookup(context.Background(), "stale.example"); err != nil || res.Addrs[0].String() != "203.0.113.20" {
+				t.Errorf("got %+v %v, want the expired answer", res, err)
+			}
+		})
+	}
+	wg.Wait()
+	if n := srv.hits.Load(); n != 1 {
+		t.Fatalf("%d fresh lookups for one expired name, want 1", n)
+	}
+	time.Sleep(time.Second)
+	if res, err := r.Lookup(context.Background(), "stale.example"); err != nil || res.Addrs[0].String() != "203.0.113.21" {
+		t.Fatalf("after the fresh answer came: got %+v %v", res, err)
+	}
+}
+
+// LookupIPv6 uses an expired IPv6 answer as Lookup does, under its own key.
+func TestExpiredIPv6AnswerIsUsedWhenServersFail(t *testing.T) {
+	srv := &fakeServer{}
+	r := &Resolver{servers: []server{srv}, cache: make(map[string]cacheEntry)}
+	r.cache[ipv6Key+"stale.example"] = cacheEntry{addrs: []netip.Addr{netip.MustParseAddr("2001:db8::20")}, source: "fake", expires: time.Now().Add(-time.Hour)}
+	res, err := r.LookupIPv6(context.Background(), "stale.example")
+	if err != nil || !res.Cached || res.Addrs[0].String() != "2001:db8::20" {
+		t.Fatalf("servers failing: got %+v %v, want the expired IPv6 answer", res, err)
+	}
+	if _, err := r.Lookup(context.Background(), "stale.example"); err == nil {
+		t.Fatal("the IPv6 entry answered an IPv4 lookup")
 	}
 }

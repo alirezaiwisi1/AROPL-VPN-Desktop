@@ -197,3 +197,32 @@ func TestVerifyExitTakesTheCountryFromCloudflare(t *testing.T) {
 		t.Fatalf("got %+v %v", got, err)
 	}
 }
+
+// Over WARP Cloudflare's loc is the user's own country (Iran with gool
+// too), so the country is ip.sb's then.
+func TestVerifyExitOverWarpTakesTheCountryFromIPDatabase(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/trace4":
+			fmt.Fprint(w, "ip=104.28.233.156\ncolo=FRA\nloc=IR\nwarp=on\n")
+		case "/geoip":
+			fmt.Fprint(w, `{"ip":"104.28.233.156","country_code":"DE","city":"Frankfurt","isp":"Cloudflare"}`)
+		}
+	}))
+	defer server.Close()
+	pool := x509.NewCertPool()
+	pool.AddCert(server.Certificate())
+	exitProbeRoots = pool
+	oldV4, oldV6, oldDetails := exitCheckIPv4URLs, exitCheckIPv6URLs, exitDetailsURLs
+	t.Cleanup(func() {
+		exitProbeRoots, exitCheckIPv4URLs, exitCheckIPv6URLs, exitDetailsURLs = nil, oldV4, oldV6, oldDetails
+	})
+	exitCheckIPv4URLs = []string{"https://example.com/trace4"}
+	exitCheckIPv6URLs = nil
+	exitDetailsURLs = []string{"https://example.com/geoip"}
+
+	got, err := VerifyExit(tunnelToAddr(server.Listener.Addr().String()), 5*time.Second)
+	if err != nil || got.CountryCode != "DE" || got.Place() != "DE, Frankfurt, Cloudflare" || got.IPv4 != "104.28.233.156" {
+		t.Fatalf("got %+v %v", got, err)
+	}
+}

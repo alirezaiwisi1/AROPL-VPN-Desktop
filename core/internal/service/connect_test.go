@@ -121,9 +121,10 @@ func TestConnectKeepsGoingWhileWarpSearches(t *testing.T) {
 	d.mu.Unlock()
 	for range 3 {
 		d.noteConnectFailure(engine, attempt, proxy.FailureWarp, false)
+		d.noteConnectFailure(engine, attempt, proxy.FailureNoNetwork, false)
 	}
 	if !d.IsOn() {
-		t.Fatal("WARP's failures ended the connect")
+		t.Fatal("WARP's or no network's failures ended the connect")
 	}
 	for range connectWakeLimit {
 		d.noteConnectFailure(engine, attempt, proxy.FailureUnreachable, false)

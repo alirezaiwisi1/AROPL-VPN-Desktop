@@ -1929,6 +1929,24 @@ abstract class AppLocalizations {
   /// **'Splits the server name (SNI) across two TLS records'**
   String get tlsFragmentRecordHint;
 
+  /// No description provided for @warpSni.
+  ///
+  /// In en, this message translates to:
+  /// **'Custom WARP SNI (MASQUE)'**
+  String get warpSni;
+
+  /// No description provided for @warpSniHint.
+  ///
+  /// In en, this message translates to:
+  /// **'e.g. chatgpt.com — empty = default'**
+  String get warpSniHint;
+
+  /// No description provided for @warpSniInvalid.
+  ///
+  /// In en, this message translates to:
+  /// **'Must be a host name such as chatgpt.com: letters, digits, dots and hyphens, without https://, a port or spaces.'**
+  String get warpSniInvalid;
+
   /// No description provided for @tlsFragmentOffHint.
   ///
   /// In en, this message translates to:

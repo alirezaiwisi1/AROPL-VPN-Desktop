@@ -81,6 +81,11 @@ func ParseEdge(spec string) (netip.Prefix, bool, error) {
 		if err != nil {
 			return netip.Prefix{}, false, fmt.Errorf("%q is not an IP or a range such as 192.0.2.0/24", spec)
 		}
+		if p.Bits() == 0 {
+			// Every address of the internet: each connection would go to
+			// a random host, not to one of Mozilla's servers.
+			return netip.Prefix{}, false, fmt.Errorf("%q is too wide for an edge: name an IP or a range such as 192.0.2.0/24", spec)
+		}
 		return p.Masked(), true, nil
 	}
 	a, err := netip.ParseAddr(spec)
@@ -140,6 +145,15 @@ func noteRecommended(u *url.URL, recommended bool) {
 	recommendedMu.Lock()
 	recommendedHosts[strings.ToLower(u.Hostname())] = true
 	recommendedMu.Unlock()
+}
+
+// NoteRecommended records the server selected for the recommended location
+// before a stand-in or WARP's fixed location replaces it, so a failover
+// back to it through a proxy still knows its anycast host.
+func NoteRecommended(c Candidate) {
+	if u, err := NormalizeURL(c.Addr); err == nil {
+		noteRecommended(u, c.IsRecommended())
+	}
 }
 
 func recommendedList() []string {

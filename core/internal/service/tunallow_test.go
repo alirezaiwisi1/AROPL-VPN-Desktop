@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -63,7 +64,7 @@ func TestTunnelRefusesDeadEnds(t *testing.T) {
 	d := newTestDaemon(t)
 	writeTestGeoIP(t, d, map[string][]string{"private": {"10.0.0.0/8"}})
 	d.applyRouting(config.Routing{Enabled: true, Direct: []string{"geoip:private"}})
-	for _, host := range []string{"10.10.34.36", "2001:4188:2:600:10:10:34:36", "172.19.0.2", "198.18.0.7"} {
+	for _, host := range []string{"10.10.34.36", "2001:4188:2:600:10:10:34:36", "172.19.0.2", "198.18.0.7", "2a03:2880:f12f:83:face:b00c:0:25de"} {
 		if d.TunnelAllows(host, "443") {
 			t.Errorf("TCP to %s is allowed", host)
 		}
@@ -118,6 +119,11 @@ func TestNetworkChangeReconnects(t *testing.T) {
 	view, _ = d.StatusView()
 	if view.NetworkChangedAt.IsZero() || time.Since(view.NetworkChangedAt) > time.Minute {
 		t.Fatalf("network change time %v", view.NetworkChangedAt)
+	}
+	// The reconnect closes the old session: the echo waits for it (its own
+	// test, which follows it), or it may start on the old one and end there.
+	for deadline := time.Now().Add(5 * time.Second); f.connects.Load() <= before && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
 	}
 	if err := lazyEcho(t, view.Proxy.Listen, "after"); err != nil {
 		t.Fatalf("after the change: %v", err)
@@ -186,6 +192,10 @@ func TestTunnelAllowsUDPThroughWarp(t *testing.T) {
 	if d.TunnelAllowsUDP("1.2.3.4", "443") {
 		t.Error("QUIC is allowed without tun.quic")
 	}
+	// QUIC to a WARP rule's site stays refused too: through WARP it slowed Facebook (#25).
+	if d.TunnelAllowsUDP("157.240.1.35", "443") {
+		t.Error("QUIC to Meta is allowed through WARP")
+	}
 	if d.TunnelAllowsUDP("192.168.1.5", "599") {
 		t.Error("the local network is allowed")
 	}
@@ -196,5 +206,27 @@ func TestTunnelAllowsUDPThroughWarp(t *testing.T) {
 	proxy.SetWarpUDP(nil, false)
 	if got, want := d.TunUDPPorts(), d.VPNUDPPorts(); !slices.Equal(got, want) {
 		t.Errorf("TUN ports without WARP %v, want Mozilla's %v", got, want)
+	}
+}
+
+// A WARP site on a port Mozilla does not carry (WhatsApp's 5222) reaches
+// WARP while WARP carries the WARP sites, as its UDP does.
+func TestTunnelAllowsWarpSitesOnAnyPortWhileWarpCarriesThem(t *testing.T) {
+	d := newTestDaemon(t)
+	writeTestGeoIP(t, d, map[string][]string{"private": {"10.0.0.0/8"}})
+	d.applyRouting(config.Routing{Enabled: true, Warp: []string{"domain:wa.test"}})
+	if d.currentRouter() == nil {
+		t.Fatal("the routing did not load")
+	}
+	if d.TunnelAllows("g.wa.test", "5222") {
+		t.Fatal("allowed without WARP: Mozilla would refuse it")
+	}
+	proxy.SetWarpDial(func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("unused") }, nil)
+	t.Cleanup(func() { proxy.SetWarpDial(nil, nil) })
+	if !d.TunnelAllows("g.wa.test", "5222") {
+		t.Fatal("a WARP site on 5222 is refused while WARP carries the WARP sites")
+	}
+	if d.TunnelAllows("chat.example", "5222") {
+		t.Fatal("a proxied destination keeps Mozilla's ports")
 	}
 }

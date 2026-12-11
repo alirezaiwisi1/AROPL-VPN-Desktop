@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/armanlife/arman-vpn-client/core/internal/egress"
@@ -52,7 +53,7 @@ func (s *SOCKSServer) serveHTTP(client *bufferedConn, clientAddr string, start t
 	}
 	if s.Auth != nil && !s.Auth.matchBasic(req.Header.Get("Proxy-Authorization")) {
 		logx.Warn("HTTP proxy client rejected: %s client=%s", errSOCKSAuth, clientAddr)
-		writeHTTPError(client, http.StatusProxyAuthRequired, "The proxy needs the username and password set in Settings.", `Basic realm="Arman VPN"`)
+		writeHTTPError(client, http.StatusProxyAuthRequired, "The proxy needs the username and password set in Settings.", `Basic realm="AROPL VPN"`)
 		return
 	}
 	if s.handshakeTimeout > 0 {
@@ -90,6 +91,14 @@ func (s *SOCKSServer) serveHTTP(client *bufferedConn, clientAddr string, start t
 		req.Header.Del(h)
 	}
 	req.Close = true
+	// A server that accepts and then goes quiet, or a client that stops
+	// reading, would hold the connection and its tunnel forever.
+	idle := time.AfterFunc(time.Duration(httpForwardIdle.Load()), func() {
+		_ = upstream.Close()
+		_ = client.Close()
+	})
+	defer idle.Stop()
+	upstream = idleResetConn{Conn: upstream, timer: idle}
 	if err := req.Write(upstream); err != nil {
 		logx.Debug("HTTP proxy request forwarding failed client=%s target=%s err=%v", clientAddr, logx.Target(target), err)
 		return
@@ -102,6 +111,30 @@ func (s *SOCKSServer) serveHTTP(client *bufferedConn, clientAddr string, start t
 	defer resp.Body.Close()
 	resp.Close = true
 	_ = resp.Write(client)
+}
+
+// httpForwardIdle ends a plain http:// request when nothing moved to or from
+// the server for that long.
+var httpForwardIdle atomic.Int64 // time.Duration; atomic: tests shorten it
+
+func init() { httpForwardIdle.Store(int64(2 * time.Minute)) }
+
+// idleResetConn pushes timer back by httpForwardIdle on every read or write.
+type idleResetConn struct {
+	net.Conn
+	timer *time.Timer
+}
+
+func (c idleResetConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.timer.Reset(time.Duration(httpForwardIdle.Load()))
+	return n, err
+}
+
+func (c idleResetConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	c.timer.Reset(time.Duration(httpForwardIdle.Load()))
+	return n, err
 }
 
 // openTarget opens a tunnel to target for a SOCKS5 or HTTP client, lists

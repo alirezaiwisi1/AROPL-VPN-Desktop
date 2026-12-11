@@ -10,6 +10,7 @@ import (
 
 	"github.com/armanlife/arman-vpn-client/core/internal/accounts"
 	"github.com/armanlife/arman-vpn-client/core/internal/logx"
+	"github.com/armanlife/arman-vpn-client/core/internal/netstate"
 	"github.com/armanlife/arman-vpn-client/core/internal/proxy"
 )
 
@@ -203,23 +204,38 @@ func (d *Daemon) wake(e *proxyEngine, why wakeReason) error {
 		ctx = attempt.ctx
 	}
 	started := time.Now()
+	// A wake begun on a network that is gone ends with it: the wake that
+	// follows connects on the new one, instead of waiting behind it.
+	change := d.networkChanges.Load()
+	ctx, cancel := d.whileNetwork(ctx, change)
+	defer cancel()
 	first := !e.connected
 	server, _ := e.selection()
 	var controller *proxy.Controller
 	var err error
-	if warpOnly(d.config().Network) {
+	expireWarpFallback(d.config().Network)
+	if netstate.ReportedDown() {
+		err = proxy.ErrNoNetwork
+	} else if warpOnly(d.config().Network) {
 		controller, err = d.connectWarpOnly(ctx, e)
 	} else {
-		controller, err = d.connectWithWarp(ctx, func() (*proxy.Controller, error) {
+		controller, err = d.connectWithWarp(ctx, func(ctx context.Context) (*proxy.Controller, error) {
 			if first {
 				return d.connectEngine(ctx, e)
 			}
 			return d.reconnectEngine(ctx, e)
 		})
+		if err != nil && ctx.Err() == nil && fallBackToWarpOnly(d.config().Network) {
+			logx.Warn("WARP: Mozilla did not connect through WARP; going on WARP alone err=%s", logx.Err(err))
+			controller, err = d.connectWarpOnly(ctx, e)
+		}
 	}
 	if ctx.Err() != nil {
 		if controller != nil {
 			_ = controller.Close()
+		}
+		if d.networkChanges.Load() != change {
+			logx.Info("connecting ended: the network changed; connecting on the new one took=%s", time.Since(started).Round(time.Millisecond))
 		}
 		return ctx.Err()
 	}
@@ -233,9 +249,11 @@ func (d *Daemon) wake(e *proxyEngine, why wakeReason) error {
 		if attempt != nil && !lasting {
 			wait = min(wait, connectRetryDelay)
 		}
-		if e.selected.Addr != server.Addr {
+		if e.selected.Addr != server.Addr || d.networkChanges.Load() != change {
 			// The failover moved to another server of the location (only
-			// the server's own failures do): the next wake tries it at once.
+			// the server's own failures do), or the network changed during
+			// the wake (its failure says nothing of the new one): the next
+			// wake tries at once.
 			e.idle.wakeFailures, wait = 0, 0
 		}
 		e.idle.wakeErr, e.idle.wakeCode, e.idle.wakeFailedAt = err, code, now
@@ -253,15 +271,19 @@ func (d *Daemon) wake(e *proxyEngine, why wakeReason) error {
 		return errProxyNotRunning
 	}
 	d.markConnected(e, attempt)
+	// A later wake after a failed test or a network change is tested too:
+	// until a test passes, the core does not count the connection as
+	// confirmed, and the phone's notification and widget, with the app
+	// closed, said "Connecting" while it worked.
+	if why != wakeForTest && (first || !d.Confirmed()) {
+		go d.autoTest(e, "proxy connected")
+	}
 	if !first {
 		logx.Info("proxy woke up for a connection account=%s took=%s", logx.Email(d.pool.ActiveName()), time.Since(started).Round(time.Millisecond))
 		return nil
 	}
 	// The line "connected to Mozilla" (connectEngine) already says it.
 	logx.Debug("proxy connected for its first use account=%s took=%s", logx.Email(d.pool.ActiveName()), time.Since(started).Round(time.Millisecond))
-	if why != wakeForTest {
-		go d.autoTest(e, "proxy connected")
-	}
 	d.registerDevices()
 	return nil
 }
@@ -290,6 +312,9 @@ func (d *Daemon) registerDevices() {
 // sleepWhenIdle puts the engine to sleep after proxy.idle_sleep without a
 // connection through Mozilla, until the engine stops.
 func (d *Daemon) sleepWhenIdle(e *proxyEngine, stopped <-chan struct{}) {
+	if d.config().Proxy.IdleSleep.Duration() <= 0 {
+		return
+	}
 	ticker := time.NewTicker(idleCheckInterval)
 	defer ticker.Stop()
 	for {

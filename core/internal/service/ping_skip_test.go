@@ -57,6 +57,9 @@ func TestSlowLocationsAreSkippedForAWhile(t *testing.T) {
 	if len(results) != 3 {
 		t.Fatalf("the answer lists %d locations; want all three, the skipped with their last figure", len(results))
 	}
+	if best, ok := proxy.FastestLocation(results); !ok || best.Code != "NL" {
+		t.Fatalf("fastest = %+v, %v; want the freshly measured NL, not a skipped cached location", best, ok)
+	}
 	for _, r := range results {
 		if r.Code == "US" && (r.PingMS != 300 || !r.Cached) {
 			t.Fatalf("US: %d ms cached=%v; want its last figure, 300, marked cached", r.PingMS, r.Cached)

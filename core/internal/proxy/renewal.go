@@ -550,6 +550,7 @@ func (c *Controller) redialablePass(failed *managedSession, now time.Time) (stri
 // Reconnect does; renewMu is held, so no renewal changes the pass
 // meanwhile. Whether the pass was fetched after a refusal carries over.
 func (c *Controller) redialLocked(token string, expiresAt time.Time) error {
+	gen := c.networkGeneration()
 	session, err := c.dialSession(token)
 	if err != nil {
 		return err
@@ -557,7 +558,10 @@ func (c *Controller) redialLocked(token string, expiresAt time.Time) error {
 	c.mu.Lock()
 	afterRefusal := c.current != nil && c.current.afterRefusal
 	c.mu.Unlock()
-	if !c.swapSession(session, token, expiresAt) {
+	if !c.swapSessionOn(gen, session, token, expiresAt) {
+		if !c.isClosed() && c.networkGeneration() != gen {
+			return nil // Reconnect's session, on the new network, serves
+		}
 		return ErrNoUsableSession
 	}
 	c.mu.Lock()
@@ -661,15 +665,26 @@ func (c *Controller) adoptPass(pass *guardian.ProxyPassInfo) error {
 		logx.Debug("existing upstream session cannot accept renewed proxy pass; rebuilding err=%s", logx.Err(err))
 	}
 
-	session, err := c.dialSession(pass.RawToken)
-	if err != nil {
-		return err
+	// A network change (Reconnect) during the dial leaves the session on
+	// the old network: the new pass is given to the session Reconnect made,
+	// or dialed again, once.
+	for attempt := 0; ; attempt++ {
+		gen := c.networkGeneration()
+		session, err := c.dialSession(pass.RawToken)
+		if err != nil {
+			return err
+		}
+		if c.swapSessionOn(gen, session, pass.RawToken, pass.ExpiresAt()) {
+			break
+		}
+		if c.isClosed() || attempt == 1 {
+			return ErrNoUsableSession
+		}
+		if c.updateCurrentSessionToken(pass.RawToken, pass.ExpiresAt()) == nil {
+			break
+		}
 	}
-
 	c.recordRenewalOutcome(nil, time.Time{})
-	if !c.swapSession(session, pass.RawToken, pass.ExpiresAt()) {
-		return ErrNoUsableSession
-	}
 	logx.Info("proxy pass renewed successfully next_expiry=%s", pass.ExpiresAt().Format(time.RFC3339))
 	return nil
 }

@@ -62,15 +62,21 @@ const (
 	udpH2DefaultStreams = 100
 )
 
+// udpH2PingEvery spaces the keepalive PINGs; a connection silent for
+// udpH2DeadAfter counts as dead (its flows reopen on their next packet).
+// udpH2IdleClose closes a connection without streams: nothing is kept open
+// toward Mozilla when no program sends UDP. Atomic time.Durations: tests
+// shorten them while an earlier test's keepalive still reads them.
+var udpH2PingEvery, udpH2DeadAfter, udpH2IdleClose atomic.Int64
+
+func init() {
+	udpH2PingEvery.Store(int64(5 * time.Second))
+	udpH2DeadAfter.Store(int64(15 * time.Second))
+	udpH2IdleClose.Store(int64(time.Minute))
+}
+
 // Vars so that tests can shorten them.
 var (
-	// udpH2PingEvery spaces the keepalive PINGs; a connection silent for
-	// udpH2DeadAfter counts as dead (its flows reopen on their next packet).
-	udpH2PingEvery = 5 * time.Second
-	udpH2DeadAfter = 15 * time.Second
-	// udpH2IdleClose closes a connection without streams: nothing is kept
-	// open toward Mozilla when no program sends UDP.
-	udpH2IdleClose = time.Minute
 	// udpH2WriteTimeout bounds one write to the network.
 	udpH2WriteTimeout = 15 * time.Second
 	// udpH2OpenTimeout bounds waiting for the answer to a CONNECT-UDP.
@@ -314,7 +320,7 @@ func (c *udpH2Conn) ended() bool {
 // keepAlive PINGs the server so that a connection the network stopped
 // carrying is found, and closes the connection when nothing uses it.
 func (c *udpH2Conn) keepAlive() {
-	ticker := time.NewTicker(udpH2PingEvery)
+	ticker := time.NewTicker(time.Duration(udpH2PingEvery.Load()))
 	defer ticker.Stop()
 	for {
 		select {
@@ -322,7 +328,7 @@ func (c *udpH2Conn) keepAlive() {
 			return
 		case <-ticker.C:
 		}
-		if since := time.Since(time.Unix(0, c.lastRead.Load())); since > udpH2DeadAfter && (c.uploading == nil || !c.uploading()) {
+		if since := time.Since(time.Unix(0, c.lastRead.Load())); since > time.Duration(udpH2DeadAfter.Load()) && (c.uploading == nil || !c.uploading()) {
 			logx.Debug("upstream UDP connection silent; closing it proxy=%s silent=%s", c.authority, since.Round(time.Second))
 			c.fail(errUDPConnClosed)
 			return
@@ -332,7 +338,7 @@ func (c *udpH2Conn) keepAlive() {
 		quiet := time.Since(c.idleSince)
 		draining := c.draining
 		c.mu.Unlock()
-		if idle && (draining || quiet > udpH2IdleClose) {
+		if idle && (draining || quiet > time.Duration(udpH2IdleClose.Load())) {
 			logx.Debug("upstream UDP connection unused; closing it proxy=%s", c.authority)
 			c.fail(errUDPConnClosed)
 			return
@@ -384,11 +390,20 @@ func (c *udpH2Conn) writeLoop() {
 // writeCapsule writes a queued packet as DATA frames, unless its stream ended
 // meanwhile.
 func (c *udpH2Conn) writeCapsule(p udpH2Packet) error {
+	dropped := p.stream.stopped.Load() || p.stream.isDone()
 	c.mu.Lock()
 	c.queued -= len(p.capsule)
+	if dropped {
+		// WritePacket took this capsule's size from the connection's send
+		// window when it queued it. Nothing goes out, so the server will
+		// never give it back: without this, every packet that waits while
+		// its stream ends would shrink the window for good, until the
+		// connection's packets were all dropped.
+		c.sendWindow += int64(len(p.capsule))
+	}
 	maxFrame := int(c.maxFrameSize)
 	c.mu.Unlock()
-	if p.stream.stopped.Load() || p.stream.isDone() {
+	if dropped {
 		return nil
 	}
 	id := p.stream.id.Load()
@@ -404,12 +419,19 @@ func (c *udpH2Conn) writeCapsule(p udpH2Packet) error {
 
 // writeHeaders starts a stream with its CONNECT-UDP request.
 func (c *udpH2Conn) writeHeaders(s *udpH2Stream, token, host, port string) error {
-	if s.isDone() {
-		c.mu.Lock()
+	c.mu.Lock()
+	draining := c.draining
+	if s.isDone() || draining {
 		c.pendingOpens--
 		c.mu.Unlock()
+		// A server that sent GOAWAY ignores a new stream: fail it now, so
+		// the open moves to another connection instead of timing out.
+		if draining {
+			s.finish(errUDPConnClosed)
+		}
 		return nil
 	}
+	c.mu.Unlock()
 	c.hbuf.Reset()
 	enc := func(name, value string, sensitive bool) {
 		_ = c.henc.WriteField(hpack.HeaderField{Name: name, Value: value, Sensitive: sensitive})
@@ -612,6 +634,11 @@ func (c *udpH2Conn) open(ctx context.Context, token, host, port string) (*udpH2S
 	case <-c.done:
 		return nil, errUDPConnClosed
 	case <-ctx.Done():
+		// A connection that left an open unanswered takes no new ones; it
+		// closes once its streams end (keepAlive).
+		c.mu.Lock()
+		c.draining = true
+		c.mu.Unlock()
 		c.endStream(s, ctx.Err())
 		return nil, &tunnelOpenTimeoutError{timeout: udpH2OpenTimeout}
 	}
@@ -783,15 +810,17 @@ func (s *udpH2Stream) WritePacket(p []byte) error {
 		c.mu.Unlock()
 		return nil
 	}
+	sent := false
 	select {
 	case c.data <- udpH2Packet{stream: s, capsule: capsule}:
 		c.queued += size
 		c.sendWindow -= int64(size)
 		s.sendWindow -= int64(size)
+		sent = true
 	default:
 	}
 	c.mu.Unlock()
-	if s.traffic != nil {
+	if sent && s.traffic != nil {
 		s.traffic(len(p))
 	}
 	return nil

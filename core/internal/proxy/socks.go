@@ -2,15 +2,19 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"time"
 
 	"github.com/armanlife/arman-vpn-client/core/internal/logx"
+	"github.com/armanlife/arman-vpn-client/core/internal/tun"
 )
 
 const (
@@ -172,6 +176,9 @@ func (s *SOCKSServer) handleConn(conn net.Conn) {
 	logx.Debug("SOCKS5 CONNECT requested client=%s target=%s", clientAddr, logx.Target(target))
 	if s.Allow != nil {
 		if host, port, err := net.SplitHostPort(target); err != nil || !s.Allow(host, port) {
+			if err == nil && s.serveForgottenFake(client, clientAddr, host, port, start) {
+				return
+			}
 			logx.Debug("SOCKS5 CONNECT refused at once: the VPN does not carry it client=%s target=%s", clientAddr, logx.Target(target))
 			s.Conns.refused(s.inbound("socks5"), clientAddr, target, RoutePort)
 			_ = writeSOCKSReply(conn, socksReplyNotAllow, nil)
@@ -200,6 +207,76 @@ func (s *SOCKSServer) handleConn(conn net.Conn) {
 	proxyBidirectional(client, upstreamConn, s.idleTimeout)
 	logx.Debug("client disconnected client=%s target=%s duration=%s", clientAddr, logx.Target(target), time.Since(start).Round(time.Millisecond))
 }
+
+// helloWait is how long a forgotten fake address's client has to send its
+// TLS hello.
+const helloWait = 10 * time.Second
+
+// serveForgottenFake serves a connection to a fake address the VPN no longer
+// knows (an app cached it from an earlier tunnel: TikTok keeps them for hours,
+// whatever the TTL) by the name in its TLS hello, instead of refusing it: each
+// refusal costs a live stream a stall while the app asks DNS again. It reports
+// false, leaving the refusal to the caller, for anything but a fake address on
+// HTTPS's port: elsewhere a server may speak first (mail on 143), and its
+// client would sit out helloWait instead of being refused at once.
+func (s *SOCKSServer) serveForgottenFake(client net.Conn, clientAddr, host, port string, start time.Time) bool {
+	ip, err := netip.ParseAddr(host)
+	if err != nil || !tun.IsFake(ip) || port != "443" {
+		return false
+	}
+	if err := writeSOCKSReply(client, socksReplySuccess, client.LocalAddr()); err != nil {
+		return true
+	}
+	_ = client.SetReadDeadline(time.Now().Add(helloWait))
+	hello, name := readHelloName(client)
+	_ = client.SetReadDeadline(time.Time{})
+	if name == "" || !s.Allow(name, port) {
+		logx.Debug("forgotten fake address closed: no name the VPN carries in its TLS hello client=%s target=%s name=%s", clientAddr, logx.Target(net.JoinHostPort(host, port)), logx.Target(name))
+		s.Conns.refused(s.inbound("socks5"), clientAddr, net.JoinHostPort(host, port), RoutePort)
+		return true
+	}
+	target := net.JoinHostPort(name, port)
+	logx.Debug("forgotten fake address served by its TLS name client=%s fake=%s target=%s", clientAddr, host, logx.Target(target))
+	upstreamConn, err := s.openTarget(client, target, clientAddr, s.inbound("socks5"))
+	if err != nil {
+		return true
+	}
+	defer upstreamConn.Close()
+	if _, err := upstreamConn.Write(hello); err != nil {
+		return true
+	}
+	proxyBidirectional(client, upstreamConn, s.idleTimeout)
+	logx.Debug("client disconnected client=%s target=%s duration=%s", clientAddr, logx.Target(target), time.Since(start).Round(time.Millisecond))
+	return true
+}
+
+// readHelloName reads a TLS ClientHello from r and returns the bytes read and
+// its server name ("" when it is none).
+func readHelloName(r io.Reader) ([]byte, string) {
+	var read bytes.Buffer
+	var name string
+	_ = tls.Server(helloConn{r: io.TeeReader(r, &read)}, &tls.Config{
+		GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
+			name = h.ServerName
+			return nil, io.EOF // the hello is all that is wanted
+		},
+	}).Handshake()
+	return read.Bytes(), name
+}
+
+// helloConn lets crypto/tls read a hello from r; it writes nothing (the
+// alert for the stopped handshake).
+type helloConn struct {
+	net.Conn
+	r io.Reader
+}
+
+func (c helloConn) Read(p []byte) (int, error)       { return c.r.Read(p) }
+func (c helloConn) Write(p []byte) (int, error)      { return len(p), nil }
+func (c helloConn) Close() error                     { return nil }
+func (c helloConn) SetDeadline(time.Time) error      { return nil }
+func (c helloConn) SetReadDeadline(time.Time) error  { return nil }
+func (c helloConn) SetWriteDeadline(time.Time) error { return nil }
 
 // inbound is how a client came, for the list of connections: the server's
 // Inbound, else protocol.
@@ -354,6 +431,17 @@ func checkSOCKSUserPass(conn net.Conn, auth *socksCredentials) error {
 
 var errUnsupportedAddrType = errors.New("unsupported SOCKS address type")
 
+// errInvalidSOCKSDomain is a name with a space or a control character: no
+// host has one, and over HTTP/1.1 it would add lines to the CONNECT request
+// that carries the pass.
+var errInvalidSOCKSDomain = errors.New("invalid SOCKS domain name")
+
+// validSOCKSDomain reports a non-empty name without spaces or control
+// characters.
+func validSOCKSDomain(name []byte) bool {
+	return len(name) > 0 && !bytes.ContainsFunc(name, func(r rune) bool { return r <= ' ' || r == 0x7f })
+}
+
 // unsupportedCommandError is a SOCKS command other than CONNECT.
 type unsupportedCommandError struct{ cmd byte }
 
@@ -393,6 +481,9 @@ func readSOCKSAddr(r io.Reader, atyp byte) (string, error) {
 		buf := make([]byte, int(size[0]))
 		if _, err := io.ReadFull(r, buf); err != nil {
 			return "", err
+		}
+		if !validSOCKSDomain(buf) {
+			return "", errInvalidSOCKSDomain
 		}
 		return string(buf), nil
 	default:

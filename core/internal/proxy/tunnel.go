@@ -9,10 +9,12 @@ import (
 	"time"
 )
 
-// defaultTunnelWriteBufSize is one HTTP/2 flow-control window: the transport
-// takes the request body no faster than the window grants, so a larger
-// buffer does not raise the speed and costs memory per tunnel.
-const defaultTunnelWriteBufSize = 64 << 10
+// defaultTunnelWriteBufSize is what a writer may run ahead of the HTTP
+// transport: one frame (16KiB). What the transport sent no longer sits here,
+// so the flow-control window still fills; the ring is held for the life of
+// every tunnel, idle ones too (measured: 200 tunnels 12.5MiB at 64KiB,
+// 3.2MiB at 16KiB; the hand-off still moves ~14GB/s).
+const defaultTunnelWriteBufSize = 16 << 10
 
 var errTunnelDeadline = errors.New("deadlines are not supported for HTTP CONNECT tunnel streams")
 

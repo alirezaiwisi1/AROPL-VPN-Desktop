@@ -136,7 +136,8 @@ func (d *Daemon) DirectApps() []string {
 // mode) sends a connection to host:port to the proxy: DNS, which the proxy
 // answers itself; a port Mozilla's proxy carries (and GitHub's SSH, which goes
 // to its HTTPS port); or a destination that goes directly (any port): the local
-// network's, or one the routing sends so.
+// network's, or one the routing sends so; or a WARP site while WARP carries
+// them. While WARP alone carries the connections, any port goes.
 // Others are refused at once rather than tried: Mozilla would refuse them, and
 // they must not go out directly. So are the addresses that lead nowhere
 // (tunnelDeadEnd), so that the app asks for the name again.
@@ -147,19 +148,38 @@ func (d *Daemon) TunnelAllows(host, port string) bool {
 	if ip, err := netip.ParseAddr(host); err == nil && tunnelDeadEnd(ip) {
 		return false
 	}
+	// WARP alone carries any port: Mozilla is not in the path.
+	if warpOnly(d.config().Network) && warpActive.Load() {
+		return true
+	}
 	if proxy.Carried(host, port) || proxy.LocalAddress(host) {
 		return true
 	}
 	r := d.currentRouter()
-	return r != nil && r.Decide(context.Background(), host, nil) == routing.Direct
+	if r == nil {
+		return false
+	}
+	// A WARP site goes through WARP on any port while WARP carries them, as
+	// its UDP does (TunnelAllowsUDP).
+	switch r.Decide(context.Background(), host, nil) {
+	case routing.Direct:
+		return true
+	case routing.Warp:
+		return proxy.WarpCarriesTCP()
+	}
+	return false
 }
 
 // tunnelDeadEnd reports an address that leads nowhere through the VPN: the VPN
 // interface's own, a filtering DNS's answer from before the VPN started, or a
-// fake address forgotten since (its name is gone with a restart).
+// fake address forgotten since (its name is gone with a restart); and Meta's
+// IPv6 network, so the Facebook app falls back to IPv4 at once.
 func tunnelDeadEnd(ip netip.Addr) bool {
-	return tun.IsVPNAddress(ip) || tun.IsFilterAddress(ip) || tun.IsFake(ip)
+	return tun.IsVPNAddress(ip) || tun.IsFilterAddress(ip) || tun.IsFake(ip) || metaIPv6.Contains(ip)
 }
+
+// metaIPv6 is Meta's IPv6 network (AS32934, config.DefaultWarpRules).
+var metaIPv6 = netip.MustParsePrefix("2a03:2880::/32")
 
 // TunnelAllowsUDP reports whether the VPN sends UDP to host:port to the proxy:
 // DNS, which the proxy answers itself; a port the VPN carries (VPNUDPPorts),

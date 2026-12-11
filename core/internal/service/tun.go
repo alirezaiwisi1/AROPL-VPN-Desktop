@@ -14,6 +14,7 @@ import (
 
 	"github.com/armanlife/arman-vpn-client/core/internal/config"
 	"github.com/armanlife/arman-vpn-client/core/internal/logx"
+	"github.com/armanlife/arman-vpn-client/core/internal/proxy"
 )
 
 // The desktop TUN mode (system_proxy.mode "tun"): the TUN service
@@ -122,7 +123,7 @@ func (d *Daemon) OpenTunListener() (addr, user, password string, err error) {
 	if d.tun.listener != nil {
 		return d.tun.listener.Addr().String(), user, password, nil
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := net.Listen("tcp", net.JoinHostPort(proxy.TunClientKey, "0"))
 	if err != nil {
 		return "", "", "", err
 	}

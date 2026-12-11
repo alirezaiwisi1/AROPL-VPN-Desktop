@@ -21,8 +21,10 @@ func TestWatchNetworkSeesAChange(t *testing.T) {
 	t.Cleanup(func() { networkNow, networkWatchInterval = oldNow, oldInterval })
 
 	d := newTestDaemon(t)
-	go d.watchNetwork()
-	t.Cleanup(func() { d.stopOnce.Do(func() { close(d.stop) }) })
+	watching := make(chan struct{})
+	go func() { defer close(watching); d.watchNetwork(networkNow, networkWatchInterval) }()
+	// Ends the watch before the cleanup above puts networkNow back.
+	t.Cleanup(func() { d.stopOnce.Do(func() { close(d.stop) }); <-watching })
 
 	time.Sleep(60 * time.Millisecond)
 	if n := d.networkChanges.Load(); n != 0 {

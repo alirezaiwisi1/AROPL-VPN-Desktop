@@ -19,13 +19,23 @@ import (
 // destination. Each destination is a flow with a tunnel of its own, opened
 // with its first packet. The association ends with the TCP connection.
 
+// udpFlowIdle closes a destination without packets for this long;
+// udpFlowCheck spaces the looks for idle flows. udpHalfDead recycles a
+// flow's tunnel that got replies before but none for this long while the
+// client still sends (a WARP association or stream the far side dropped
+// silently): a call's incoming audio would stay dead. Tests change them
+// (atomic: an earlier test's closeIdle still reads them).
+var udpFlowIdle, udpFlowCheck, udpHalfDead atomic.Int64 // time.Duration
+
+func init() {
+	udpFlowIdle.Store(int64(2 * time.Minute))
+	udpFlowCheck.Store(int64(15 * time.Second))
+	udpHalfDead.Store(int64(25 * time.Second))
+}
+
 const (
 	socksCmdUDP = 0x03
 
-	// udpFlowIdle closes a destination without packets for this long.
-	udpFlowIdle = 2 * time.Minute
-	// udpFlowCheck spaces the looks for idle flows.
-	udpFlowCheck = 15 * time.Second
 	// udpMaxFlows bounds one association's destinations; the one unused for
 	// longest makes room for a new one.
 	udpMaxFlows = 128
@@ -33,6 +43,11 @@ const (
 	udpPending = 16
 	// udpMaxPacket is the largest UDP packet.
 	udpMaxPacket = 65535
+	// tunUDPMaxPacket is the largest UDP packet from or to the TUN (the
+	// largest tun.mtu, config.MaxTunMTU): a buffer per socket and per
+	// destination, and the TUN opens thousands.
+	// shortcut: a larger reply to the TUN is cut, upgrade if a real app needs it.
+	tunUDPMaxPacket = 9000
 	// udpRetryWait is how long a destination's packets are dropped after its
 	// tunnel failed, and udpRefusedWait after it was refused, before the next
 	// packet tries again.
@@ -113,9 +128,17 @@ func addrOf(addr net.Addr) (netip.Addr, bool) {
 	return ip.Unmap(), ok
 }
 
+// maxPacket is the largest packet this association's buffers hold.
+func (a *udpAssociation) maxPacket() int {
+	if a.s.Inbound == "tun" {
+		return tunUDPMaxPacket
+	}
+	return udpMaxPacket
+}
+
 // readClient takes the client's packets until the socket closes.
 func (a *udpAssociation) readClient() {
-	buf := make([]byte, udpMaxPacket+1)
+	buf := make([]byte, a.maxPacket()+1)
 	for {
 		n, from, err := a.sock.ReadFromUDPAddrPort(buf)
 		if err != nil {
@@ -182,7 +205,7 @@ func (a *udpAssociation) flow(target string) *udpFlow {
 
 // closeIdle closes the flows without packets, until the association ends.
 func (a *udpAssociation) closeIdle() {
-	ticker := time.NewTicker(udpFlowCheck)
+	ticker := time.NewTicker(time.Duration(udpFlowCheck.Load()))
 	defer ticker.Stop()
 	for range ticker.C {
 		a.mu.Lock()
@@ -191,9 +214,11 @@ func (a *udpAssociation) closeIdle() {
 			return
 		}
 		for target, f := range a.flows {
-			if time.Since(time.Unix(0, f.lastUsed.Load())) > udpFlowIdle {
+			if time.Since(time.Unix(0, f.lastUsed.Load())) > time.Duration(udpFlowIdle.Load()) {
 				delete(a.flows, target)
 				go f.close()
+			} else if f.halfDead() {
+				go f.recycle()
 			}
 		}
 		a.mu.Unlock()
@@ -219,14 +244,19 @@ type udpFlow struct {
 	// header starts each reply to the client.
 	header   []byte
 	lastUsed atomic.Int64
+	// lastRecv is when the current tunnel last brought a reply; 0 before
+	// its first.
+	lastRecv atomic.Int64
 
 	mu      sync.Mutex
 	tunnel  UDPTunnel
 	opening bool
 	closed  bool
 	pending [][]byte
-	// waitUntil: packets are dropped until then, after a failure.
+	// waitUntil: packets are dropped until then, after a failure, unless
+	// the way UDP goes changed since (waitGen, warpUDPGen).
 	waitUntil time.Time
+	waitGen   uint64
 	tracked   *trackedConn
 }
 
@@ -249,7 +279,7 @@ func (f *udpFlow) send(p []byte) {
 			f.pending = append(f.pending, append([]byte(nil), p...))
 		}
 		f.mu.Unlock()
-	case time.Now().Before(f.waitUntil):
+	case time.Now().Before(f.waitUntil) && f.waitGen == warpUDPGen.Load():
 		f.mu.Unlock()
 	default:
 		f.opening = true
@@ -262,12 +292,13 @@ func (f *udpFlow) send(p []byte) {
 // open opens the tunnel, sends what waited, and reads the replies.
 func (f *udpFlow) open() {
 	a := f.a
+	gen := warpUDPGen.Load() // the way it is refused or fails on
 	if allow := a.s.AllowUDP; allow != nil {
 		if host, port, err := net.SplitHostPort(f.target); err != nil || !allow(host, port) {
 			f.mu.Lock()
 			f.opening = false
 			f.pending = nil
-			f.waitUntil = time.Now().Add(udpRefusedWait)
+			f.waitUntil, f.waitGen = time.Now().Add(udpRefusedWait), gen
 			f.mu.Unlock()
 			a.s.Conns.refusedUDP(a.inbound, a.clientAddr, f.target, RoutePort)
 			logx.Debug("UDP refused at once: the VPN does not carry it client=%s target=%s", a.clientAddr, logx.Target(f.target))
@@ -294,7 +325,7 @@ func (f *udpFlow) open() {
 		if errors.Is(err, ErrUDPPort) || errors.Is(err, ErrBlockedByRule) || (errors.As(err, &connectErr) && connectErr.statusCode == 502) {
 			wait = udpRefusedWait
 		}
-		f.waitUntil = time.Now().Add(wait)
+		f.waitUntil, f.waitGen = time.Now().Add(wait), gen
 		f.mu.Unlock()
 		a.s.Conns.failed(tracked, f.target, err)
 		logx.Debug("UDP tunnel open failed client=%s target=%s err=%s", a.clientAddr, logx.Target(f.target), logx.Err(err))
@@ -307,6 +338,7 @@ func (f *udpFlow) open() {
 		return
 	}
 	f.tunnel, f.tracked = tunnel, tracked
+	f.lastRecv.Store(0)
 	f.mu.Unlock()
 	transport := ""
 	if a.s.Transport != nil {
@@ -327,7 +359,7 @@ func (f *udpFlow) open() {
 // readTunnel passes the replies to the client until the tunnel ends.
 func (f *udpFlow) readTunnel(tunnel UDPTunnel, tracked *trackedConn) {
 	a := f.a
-	buf := make([]byte, len(f.header)+udpMaxPacket+1)
+	buf := make([]byte, len(f.header)+a.maxPacket()+1)
 	copy(buf, f.header)
 	for {
 		n, err := tunnel.ReadPacket(buf[len(f.header):])
@@ -335,7 +367,9 @@ func (f *udpFlow) readTunnel(tunnel UDPTunnel, tracked *trackedConn) {
 			f.tunnelEnded(tunnel, err)
 			return
 		}
-		f.lastUsed.Store(time.Now().UnixNano())
+		now := time.Now().UnixNano()
+		f.lastUsed.Store(now)
+		f.lastRecv.Store(now)
 		tracked.addDown(n)
 		a.mu.Lock()
 		peer := a.peer
@@ -345,6 +379,31 @@ func (f *udpFlow) readTunnel(tunnel UDPTunnel, tracked *trackedConn) {
 			return
 		}
 	}
+}
+
+// halfDead: the tunnel had replies, none for udpHalfDead, and the client
+// sent since the last look.
+func (f *udpFlow) halfDead() bool {
+	recv := f.lastRecv.Load()
+	return recv != 0 && time.Since(time.Unix(0, recv)) > time.Duration(udpHalfDead.Load()) &&
+		time.Since(time.Unix(0, f.lastUsed.Load())) < time.Duration(udpFlowCheck.Load())
+}
+
+// recycle closes a half-dead tunnel; the client's next packet opens a new
+// one at once.
+func (f *udpFlow) recycle() {
+	f.mu.Lock()
+	tunnel, tracked := f.tunnel, f.tracked
+	if tunnel == nil || f.closed {
+		f.mu.Unlock()
+		return
+	}
+	f.tunnel, f.tracked = nil, nil
+	f.lastRecv.Store(0)
+	f.mu.Unlock()
+	_ = tunnel.Close()
+	f.a.s.Conns.end(tracked)
+	logx.Info("UDP tunnel recycled: no reply while sending client=%s target=%s", f.a.clientAddr, logx.Target(f.target))
 }
 
 // tunnelEnded forgets a tunnel that ended; the next packet opens a new one.
@@ -358,7 +417,7 @@ func (f *udpFlow) tunnelEnded(tunnel UDPTunnel, err error) {
 	tracked := f.tracked
 	f.tracked = nil
 	if !f.closed {
-		f.waitUntil = time.Now().Add(udpRetryWait)
+		f.waitUntil, f.waitGen = time.Now().Add(udpRetryWait), warpUDPGen.Load()
 	}
 	f.mu.Unlock()
 	_ = tunnel.Close()
@@ -402,6 +461,9 @@ func parseUDPRequest(b []byte) (target string, payload []byte, ok bool) {
 		at += size
 	case socksAtypDomain:
 		if len(b) < at+1 || b[at] == 0 || len(b) < at+1+int(b[at]) {
+			return "", nil, false
+		}
+		if !validSOCKSDomain(b[at+1 : at+1+int(b[at])]) {
 			return "", nil, false
 		}
 		host = string(b[at+1 : at+1+int(b[at])])

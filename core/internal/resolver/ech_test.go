@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"sync/atomic"
 	"testing"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -162,27 +164,113 @@ func TestLookupECHWithoutAKey(t *testing.T) {
 	}
 }
 
-// The fallback servers are asked too, each server once; with no resolver
-// (the system's) only they are.
+// With configured servers the fallback ones come only after them, and only
+// when dns.fallback_to_system allows; with no resolver (the system's) only
+// they are asked.
 func TestECHServersAddTheFallbackOnes(t *testing.T) {
-	r, err := New([]string{"udp://1.1.1.1", "9.9.9.9"}, false)
+	names := func(servers []server) (out []string) {
+		for _, s := range servers {
+			out = append(out, s.String())
+		}
+		return out
+	}
+	r, err := New([]string{"udp://1.1.1.1", "9.9.9.9"}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var names []string
-	for _, s := range r.echServers() {
-		names = append(names, s.String())
+	first, then := r.echServers()
+	if got, want := names(first), []string{"1.1.1.1", "9.9.9.9"}; !slices.Equal(got, want) {
+		t.Fatalf("first %v, want %v", got, want)
 	}
-	want := []string{"1.1.1.1", "9.9.9.9", "https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query", "8.8.8.8"}
-	if len(names) != len(want) {
-		t.Fatalf("got %v, want %v", names, want)
+	if got, want := names(then), []string{"https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query", "8.8.8.8"}; !slices.Equal(got, want) {
+		t.Fatalf("then %v, want %v", got, want)
 	}
-	for i := range want {
-		if names[i] != want[i] {
-			t.Fatalf("got %v, want %v", names, want)
+	strict, err := New([]string{"9.9.9.9"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, then := strict.echServers(); len(then) != 0 {
+		t.Fatalf("without fallback_to_system the name goes to %v", names(then))
+	}
+	if first, then := (*Resolver)(nil).echServers(); len(first) != len(echFallbackSpecs) || len(then) != 0 {
+		t.Fatalf("the system resolver asks %v then %v", names(first), names(then))
+	}
+}
+
+// A working configured server is the only one asked: the relay's name does
+// not reach the public fallback servers beside it. When it fails, they are
+// asked only if fallback_to_system allows.
+func TestLookupECHKeepsTheNameOnTheConfiguredServers(t *testing.T) {
+	key := []byte{0, 3, 1, 2, 3}
+	var asked atomic.Int32
+	fallback := startECHDNSCounting(t, key, &asked)
+	old := echFallback
+	echFallback = func() []server {
+		s, err := parseServer("udp://" + fallback)
+		if err != nil {
+			t.Fatal(err)
 		}
+		return []server{s}
 	}
-	if n := len((*Resolver)(nil).echServers()); n != len(echFallbackSpecs) {
-		t.Fatalf("the system resolver asks %d servers", n)
+	t.Cleanup(func() { echFallback = old })
+
+	r, err := New([]string{startECHDNS(t, key, false)}, true)
+	if err != nil {
+		t.Fatal(err)
 	}
+	if _, _, err := r.LookupECH(context.Background(), "relay.example"); err != nil {
+		t.Fatal(err)
+	}
+	if n := asked.Load(); n != 0 {
+		t.Fatalf("the fallback server was asked %d times beside a working one", n)
+	}
+
+	dead, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadAddr := dead.LocalAddr().String()
+	dead.Close()
+	strict, err := New([]string{deadAddr}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := strict.LookupECH(context.Background(), "relay.example"); err == nil {
+		t.Fatal("a dead server gave a key")
+	}
+	if n := asked.Load(); n != 0 {
+		t.Fatalf("without fallback_to_system the fallback server was asked %d times", n)
+	}
+	loose, err := New([]string{deadAddr}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _, err := loose.LookupECH(context.Background(), "relay.example"); err != nil || string(got) != string(key) {
+		t.Fatalf("fallback key %v err %v", got, err)
+	}
+	if asked.Load() == 0 {
+		t.Fatal("the fallback server was not asked after the configured one failed")
+	}
+}
+
+// startECHDNSCounting serves key over UDP and counts the queries.
+func startECHDNSCounting(t *testing.T, key []byte, asked *atomic.Int32) string {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pc.Close() })
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			asked.Add(1)
+			_, _ = pc.WriteTo(httpsAnswer(t, buf[:n], key, false), addr)
+		}
+	}()
+	return pc.LocalAddr().String()
 }

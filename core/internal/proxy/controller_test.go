@@ -334,3 +334,116 @@ func TestProxyControllerSkipsRebuildWhenSessionAlreadyReplaced(t *testing.T) {
 		t.Fatalf("expected rebuild to be skipped, got %d rebuilds", rebuilds.Load())
 	}
 }
+
+func TestProxyControllerReconnectDoesNotOverwriteAReplacementDuringDial(t *testing.T) {
+	old := &managedSession{
+		session:   &fakeProxySession{},
+		rawToken:  "old-token",
+		expiresAt: time.Now().Add(time.Hour),
+		accepting: true,
+	}
+	newerSession := &fakeProxySession{}
+	staleDial := &fakeProxySession{}
+	c := &Controller{current: old}
+	c.sessionFactory = func(token string) (proxySession, error) {
+		if token != "old-token" {
+			t.Errorf("dial token = %q, want old-token", token)
+		}
+		c.swapSession(newerSession, "newer-token", time.Now().Add(time.Hour))
+		return staleDial, nil
+	}
+
+	if err := c.Reconnect(); err != nil {
+		t.Fatalf("Reconnect: %v", err)
+	}
+	c.mu.Lock()
+	current, token := c.current.session, c.current.rawToken
+	c.mu.Unlock()
+	if current != newerSession || token != "newer-token" {
+		t.Fatalf("current session/token = %p/%q, want newer session/%q", current, token, "newer-token")
+	}
+	if got := staleDial.closeCount.Load(); got != 1 {
+		t.Fatalf("stale dial closed %d times, want 1", got)
+	}
+}
+
+func TestReconnectSwapAndTokenRenewalAreAtomic(t *testing.T) {
+	oldSession := &fakeProxySession{token: "old-token"}
+	old := &managedSession{
+		session:   oldSession,
+		rawToken:  "old-token",
+		expiresAt: time.Now().Add(time.Hour),
+		accepting: true,
+	}
+	oldExpiry := old.expiresAt
+	redial := &fakeProxySession{}
+	c := &Controller{current: old}
+	start := make(chan struct{})
+	updated := make(chan error, 1)
+	swapped := make(chan error, 1)
+	go func() {
+		<-start
+		updated <- c.updateCurrentSessionToken("new-token", time.Now().Add(2*time.Hour))
+	}()
+	go func() {
+		<-start
+		swapped <- c.swapReconnectSession(redial, "old-token", oldExpiry, old, "old-token")
+	}()
+	close(start)
+	if err := <-updated; err != nil {
+		t.Fatalf("updateCurrentSessionToken: %v", err)
+	}
+	if err := <-swapped; err != nil {
+		t.Fatalf("swapReconnectSession: %v", err)
+	}
+
+	c.mu.Lock()
+	current, token := c.current.session, c.current.rawToken
+	c.mu.Unlock()
+	if token != "new-token" {
+		t.Fatalf("current token = %q, want new-token", token)
+	}
+	if current == redial && redial.closeCount.Load() != 0 {
+		t.Fatal("committed redial session was closed")
+	}
+	if current != redial && redial.closeCount.Load() != 1 {
+		t.Fatalf("rejected redial closed %d times, want 1", redial.closeCount.Load())
+	}
+}
+
+// A redial whose dial began before a network change (Reconnect) does not
+// replace the session Reconnect opened on the new network.
+func TestRedialDialedBeforeReconnectIsNotPublished(t *testing.T) {
+	old := &managedSession{
+		session:   &fakeProxySession{},
+		rawToken:  "pass",
+		expiresAt: time.Now().Add(time.Hour),
+		accepting: true,
+	}
+	fresh, stale := &fakeProxySession{}, &fakeProxySession{}
+	c := &Controller{current: old}
+	calls := 0
+	c.sessionFactory = func(string) (proxySession, error) {
+		calls++
+		if calls == 1 {
+			// The network changes while the redial dials on the old one.
+			if err := c.Reconnect(); err != nil {
+				t.Errorf("Reconnect: %v", err)
+			}
+			return stale, nil
+		}
+		return fresh, nil
+	}
+	if err := c.redialLocked("pass", old.expiresAt); err != nil {
+		t.Fatalf("redialLocked: %v", err)
+	}
+	c.mu.Lock()
+	current := c.current.session
+	c.mu.Unlock()
+	if current != fresh {
+		t.Fatalf("current session is %p, want Reconnect's %p", current, fresh)
+	}
+	if stale.closeCount.Load() != 1 {
+		t.Fatalf("stale session closed %d times, want 1", stale.closeCount.Load())
+	}
+}

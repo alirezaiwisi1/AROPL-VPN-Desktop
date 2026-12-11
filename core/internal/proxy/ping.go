@@ -52,9 +52,14 @@ type LocationPing struct {
 	// Cached marks a figure from an earlier measurement, kept because the
 	// location was slow and was left out of this one.
 	Cached bool `json:"cached,omitempty"`
+	// notMeasured keeps an overall-deadline partial result out of selection.
+	notMeasured bool
 }
 
 func (p LocationPing) OK() bool { return p.Error == "" && p.PingMS > 0 }
+
+// MeasurementComplete is false only when the overall ping run left this target unmeasured.
+func (p LocationPing) MeasurementComplete() bool { return !p.notMeasured }
 
 // PingTargets returns one candidate per location, in server-list order.
 func PingTargets(countries []serverlist.Country) []Candidate {
@@ -75,8 +80,8 @@ func PingTargets(countries []serverlist.Country) []Candidate {
 type pingMeter func(ctx context.Context, target Candidate) (time.Duration, error)
 
 // pingSessionDialer opens a measurement session; tests replace it.
-var pingSessionDialer = func(proxyURL *url.URL, token string, timeout time.Duration) (proxySession, error) {
-	return dialH2ProxySession(proxyURL, token, timeout)
+var pingSessionDialer = func(ctx context.Context, proxyURL *url.URL, token string, timeout time.Duration) (proxySession, error) {
+	return dialH2ProxySessionContext(ctx, proxyURL, token, timeout)
 }
 
 // TunnelMeter measures through a fresh HTTP/2 session per location, using
@@ -89,11 +94,18 @@ func TunnelMeter(token string) pingMeter {
 		}
 		// Its spare addresses are tried when its own does not answer.
 		noteRecommended(proxyURL, target.IsRecommended())
-		session, err := pingSessionDialer(proxyURL, token, pingSessionTimeout)
+		session, err := pingSessionDialer(ctx, proxyURL, token, pingSessionTimeout)
 		if err != nil {
+			if ctx.Err() != nil {
+				return 0, ctx.Err()
+			}
 			return 0, err
 		}
-		defer session.Close()
+		stopClose := context.AfterFunc(ctx, func() { _ = session.Close() })
+		defer func() {
+			stopClose()
+			_ = session.Close()
+		}()
 		best := time.Duration(0)
 		var lastErr error
 		for attempt := 0; attempt < pingAttempts && ctx.Err() == nil; attempt++ {
@@ -112,6 +124,9 @@ func TunnelMeter(token string) pingMeter {
 			if best == 0 || elapsed < best {
 				best = elapsed
 			}
+		}
+		if err := ctx.Err(); err != nil {
+			return 0, err
 		}
 		if best > 0 {
 			return best, nil
@@ -159,12 +174,19 @@ func PingLocations(ctx context.Context, targets []Candidate, run PingRun) []Loca
 			for i := range next {
 				if ctx.Err() != nil {
 					results[i].Error = pingErrorText(errPingNotStarted)
-				} else if latency, err := run.Meter(ctx, targets[i]); err != nil {
-					results[i].Error = pingErrorText(err)
+					results[i].notMeasured = true
 				} else {
-					results[i].PingMS = max(1, latency.Milliseconds())
+					latency, err := run.Meter(ctx, targets[i])
+					if ctx.Err() != nil {
+						results[i].Error = pingErrorText(errPingNotStarted)
+						results[i].notMeasured = true
+					} else if err != nil {
+						results[i].Error = pingErrorText(err)
+					} else {
+						results[i].PingMS = max(1, latency.Milliseconds())
+					}
 				}
-				if run.OnUpdate != nil {
+				if run.OnUpdate != nil && ctx.Err() == nil {
 					updateMu.Lock()
 					run.OnUpdate(results[i])
 					updateMu.Unlock()
@@ -258,12 +280,16 @@ func MergePings(old, measured []LocationPing) []LocationPing {
 	return merged
 }
 
-// FastestLocation picks the reachable location with the lowest latency,
-// from every location in the server list, including those it marks locked.
-// A location that failed the measurement is never picked.
+// FastestLocation picks the reachable non-cached location with the lowest
+// latency, including locked locations. Incomplete runs are never selected.
 func FastestLocation(results []LocationPing) (LocationPing, bool) {
 	for _, r := range results {
-		if r.OK() {
+		if !r.MeasurementComplete() {
+			return LocationPing{}, false
+		}
+	}
+	for _, r := range results {
+		if r.OK() && !r.Cached {
 			return r, true
 		}
 	}

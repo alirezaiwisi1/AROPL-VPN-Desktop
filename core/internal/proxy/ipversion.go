@@ -101,7 +101,7 @@ func stepName(step string) string {
 // Through the user's own SOCKS5 proxy, which picks the address itself, the
 // version is the proxy's.
 func dialUpstream(ctx context.Context, address string) (net.Conn, error) {
-	if resolver.UpstreamProxy() != "" {
+	if resolver.UpstreamProxy() != "" && !directData.Load() {
 		return resolver.Dial(ctx, "tcp", address)
 	}
 	if at, ok := edgeAddress(address); ok {

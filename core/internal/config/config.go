@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/armanlife/arman-vpn-client/core/internal/evasion"
 	"github.com/armanlife/arman-vpn-client/core/internal/guardian"
 	"github.com/armanlife/arman-vpn-client/core/internal/hellosplit"
 	"github.com/armanlife/arman-vpn-client/core/internal/resolver"
@@ -89,7 +90,7 @@ type Tun struct {
 	// too); by default it is refused, and apps fall back to TCP.
 	QUIC bool `json:"quic,omitempty"`
 	// MTU is the VPN interface's MTU (the phone's VPN and the desktop's TUN
-	// adapter), MinTunMTU to MaxTunMTU; 0 keeps each one's own (1500 on the
+	// adapter), MinTunMTU to MaxTunMTU; 0 keeps each one's own (1280 on the
 	// phone, 9000 on the desktop).
 	MTU int `json:"mtu,omitempty"`
 }
@@ -225,6 +226,8 @@ var DefaultWarpRules = []string{
 	"domain:facebook.com", "domain:facebook.net", "domain:fb.com", "domain:fb.me",
 	"domain:fb.watch", "domain:fbcdn.net", "domain:fbcdn.com", "domain:fbsbx.com",
 	"domain:messenger.com", "domain:m.me", "domain:threads.net", "domain:threads.com",
+	// The Facebook app's own API and fallback names (hagezi's lists).
+	"domain:fbpigeon.com", "domain:m-freeway.com",
 	"31.13.24.0/21", "31.13.64.0/18", "57.144.0.0/14", "66.220.144.0/20",
 	"69.63.176.0/20", "69.171.224.0/19", "102.132.96.0/20", "129.134.0.0/17",
 	"157.240.0.0/17", "157.240.192.0/18", "163.70.128.0/17", "173.252.64.0/18",
@@ -359,9 +362,23 @@ type Network struct {
 	// country), and UDP does not go through. Off by default; the app asks
 	// before turning it on.
 	WarpOnly bool `json:"warp_only,omitempty"`
+	// WarpGool sends WARP's exit through a second, WireGuard, hop inside
+	// the MASQUE tunnel (the engine's gool), so Cloudflare gives it an exit
+	// outside the user's country. Slower; off by default.
+	WarpGool bool `json:"warp_gool,omitempty"`
+	// WarpSNI, when set, is a server name the WARP engine's MASQUE
+	// handshake puts in its ClientHello, tried before its own ways
+	// (evasion.SetCustomSNI): one the network lets through, such as
+	// chatgpt.com. Empty by default.
+	WarpSNI string `json:"warp_sni,omitempty"`
 	// WarpAlways reaches Mozilla through WARP from the start, never
 	// directly, even on a network where Mozilla answers. With WarpEnabled.
-	WarpAlways            bool   `json:"warp_always,omitempty"`
+	WarpAlways bool `json:"warp_always,omitempty"`
+	// WarpPath is how WarpAlways reaches WARP: WarpPathDirect (WARP's
+	// gateways directly, Mozilla through WARP), WarpPathMozilla (Mozilla
+	// directly, WARP inside Mozilla's tunnel), or WarpPathAuto ("" too):
+	// both at once, the first with a tunnel wins.
+	WarpPath              string `json:"warp_path,omitempty"`
 	UpstreamProxyEnabled  bool   `json:"upstream_proxy_enabled"`
 	UpstreamProxyType     string `json:"upstream_proxy_type,omitempty"`
 	UpstreamProxy         string `json:"upstream_proxy"`
@@ -406,7 +423,7 @@ func Default() Config {
 			Listen:              DefaultProxyListen,
 			Transport:           "h2",
 			IPVersion:           "auto",
-			UpstreamConnections: 1,
+			UpstreamConnections: 3,
 			MaxConnections:      256,
 			IdleSleep:           Duration(DefaultIdleSleep),
 		},
@@ -763,6 +780,13 @@ func ValidateRelay(raw string) error {
 	return nil
 }
 
+// The network.warp_path choices.
+const (
+	WarpPathAuto    = "auto"
+	WarpPathDirect  = "direct"
+	WarpPathMozilla = "mozilla"
+)
+
 // The network.api_relay_ech choices.
 const (
 	RelayECHOff     = "off"
@@ -873,6 +897,14 @@ func (c Config) Validate() error {
 	if err := ValidateRelay(c.Network.APIRelay); err != nil {
 		return fmt.Errorf("network.api_relay: %w", err)
 	}
+	if s := c.Network.WarpSNI; s != "" && !evasion.ValidSNI(s) {
+		return fmt.Errorf("network.warp_sni: %q is not a host name such as chatgpt.com (letters, digits, dots and hyphens; no scheme, port or space)", s)
+	}
+	switch c.Network.WarpPath {
+	case "", WarpPathAuto, WarpPathDirect, WarpPathMozilla:
+	default:
+		return fmt.Errorf("network.warp_path: %q is not auto, direct, or mozilla", c.Network.WarpPath)
+	}
 	switch c.Network.APIRelayECH {
 	case "", RelayECHOff, RelayECHOn, RelayECHRequire:
 	default:
@@ -885,10 +917,12 @@ func (c Config) Validate() error {
 		return fmt.Errorf("network.hello_split: %q is not auto, off, sni, first-byte, or record", c.Network.HelloSplit)
 	}
 	if e := strings.TrimSpace(c.Network.Edge); e != "" {
-		if _, err := netip.ParsePrefix(e); err != nil {
+		if p, err := netip.ParsePrefix(e); err != nil {
 			if _, err := netip.ParseAddr(e); err != nil {
 				return fmt.Errorf("network.edge: %q is not an IP or a range such as 192.0.2.0/24", c.Network.Edge)
 			}
+		} else if p.Bits() == 0 {
+			return fmt.Errorf("network.edge: %q is every address of the internet, too wide for an edge: name an IP or a range such as 192.0.2.0/24", c.Network.Edge)
 		}
 	}
 	if err := ValidateUpstreamProxy(c.Network, c.Proxy.Listen); err != nil {

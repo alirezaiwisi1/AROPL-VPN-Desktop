@@ -70,7 +70,14 @@ func configureDNS(cfg config.DNS) error {
 // network.warp_always as configureAPIRelay last applied them.
 var lastWarpOnly, lastWarpAlways atomic.Bool
 
+// apiRelayMu makes each configureAPIRelay whole: the WARP timer and a saved
+// setting call it from different goroutines, and the globals it sets must
+// come from one call.
+var apiRelayMu sync.Mutex
+
 func configureAPIRelay(n config.Network) error {
+	apiRelayMu.Lock()
+	defer apiRelayMu.Unlock()
 	hellosplit.Set(n.HelloSplit)
 	if err := proxy.SetEdge(n.Edge); err != nil {
 		return fmt.Errorf("network.edge: %w", err)
@@ -86,12 +93,29 @@ func configureAPIRelay(n config.Network) error {
 		// at once when the direct connection does not get through.
 		warpActive.Store(false)
 	}
+	if gool, sni := warp.SetGool(n.WarpGool), evasion.SetCustomSNI(n.WarpSNI); gool || sni {
+		// A running engine keeps its arguments and ways: the next
+		// connection starts it again with gool or without, and with the
+		// user's server name or without.
+		warpActive.Store(false)
+		warp.Default.Stop()
+	}
 	if !warpWanted(n) && !warpOnly(n) {
 		// Turned off, or an upstream proxy took its place.
 		warpActive.Store(false)
 		warp.Default.Stop()
 	}
+	if !warpAlways(n) {
+		// WARP through Mozilla is "always"'s alone, with a tunnel or still
+		// searching for one.
+		warpBeside.Store(false)
+		warp.Via.Stop()
+	}
 	proxyKind, proxyAddress, username, password, viaWarp := warpRoute(n)
+	if !viaWarp {
+		// Mozilla's data past WARP only: never past the user's own proxy.
+		proxy.SetDirectData(false)
+	}
 	if err := resolver.SetUpstreamProxy(proxyKind, proxyAddress, username, password); err != nil {
 		return err
 	}
@@ -99,10 +123,21 @@ func configureAPIRelay(n config.Network) error {
 	// and UDP: to the ports Mozilla does not carry (calls), or all of it
 	// when WARP alone is used.
 	if viaWarp {
-		proxy.SetWarpDial(warpDialer(proxyAddress))
-		proxy.SetWarpUDP(warpUDPOpener(proxyAddress), warpOnly(n))
+		// No readiness: Mozilla goes through WARP too, so a WARP site waits
+		// for WARP's tunnel (warpDialer) rather than going to Mozilla at once.
+		proxy.SetWarpDial(warpDialer(warp.Default, proxyAddress), nil)
+		proxy.SetWarpUDP(warpUDPOpener(warp.Default, proxyAddress), warpOnly(n))
+	} else if beside() {
+		// Mozilla directly; only those through the engine beside it: WARP
+		// through Mozilla, or WARP directly when it won the race (the loser,
+		// warp.Via then, is stopped and has no port).
+		e := besideEngine.Load()
+		addr := e.Address()
+		proxy.SetWarpDial(warpDialer(e, addr), e.Ready)
+		proxy.SetWarpUDP(warpUDPOpener(e, addr), false)
+		logx.Info("WARP beside Mozilla carries the WARP sites and the UDP Mozilla does not (calls) way=%s socks=%s", e.Way(), addr)
 	} else {
-		proxy.SetWarpDial(nil)
+		proxy.SetWarpDial(nil, nil)
 		proxy.SetWarpUDP(nil, false)
 	}
 	switch {

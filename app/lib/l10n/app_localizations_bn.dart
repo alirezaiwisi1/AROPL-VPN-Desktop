@@ -1044,6 +1044,16 @@ class AppLocalizationsBn extends AppLocalizations {
       'সার্ভারের নাম (SNI) দুটি TLS রেকর্ডে ভাগ করে';
 
   @override
+  String get warpSni => 'Custom WARP SNI (MASQUE)';
+
+  @override
+  String get warpSniHint => 'e.g. chatgpt.com — empty = default';
+
+  @override
+  String get warpSniInvalid =>
+      'Must be a host name such as chatgpt.com: letters, digits, dots and hyphens, without https://, a port or spaces.';
+
+  @override
   String get tlsFragmentOffHint => 'সাধারণ TLS সংযোগ';
 
   @override

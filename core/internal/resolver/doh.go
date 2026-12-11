@@ -55,6 +55,20 @@ func newDoHServer(u string) *dohServer {
 
 func (s *dohServer) String() string { return s.url }
 
+// CloseIdle drops the DNS-over-HTTPS servers' idle connections: after a
+// network change they belong to the network that is gone, and a query on
+// one waits out queryTimeout (HTTP/2 sends no health check).
+func (r *Resolver) CloseIdle() {
+	if r == nil {
+		return
+	}
+	for _, s := range r.servers {
+		if d, ok := s.(*dohServer); ok {
+			d.client.CloseIdleConnections()
+		}
+	}
+}
+
 // lookup6 asks for AAAA records alone.
 func (s *dohServer) lookup6(ctx context.Context, host string) ([]netip.Addr, time.Duration, error) {
 	return s.query(ctx, host, dnsmessage.TypeAAAA)
@@ -125,6 +139,14 @@ func parseAnswer(body []byte, qtype dnsmessage.Type) ([]netip.Addr, time.Duratio
 	}
 	var addrs []netip.Addr
 	var ttl time.Duration
+	hasTTL := false
+	addTTL := func(seconds uint32) {
+		recordTTL := time.Duration(seconds) * time.Second
+		if !hasTTL || recordTTL < ttl {
+			ttl = recordTTL
+			hasTTL = true
+		}
+	}
 	for {
 		h, err := p.AnswerHeader()
 		if errors.Is(err, dnsmessage.ErrSectionDone) {
@@ -134,6 +156,9 @@ func parseAnswer(body []byte, qtype dnsmessage.Type) ([]netip.Addr, time.Duratio
 			return nil, 0, err
 		}
 		if h.Type != qtype {
+			if h.Type == dnsmessage.TypeCNAME {
+				addTTL(h.TTL)
+			}
 			if err := p.SkipAnswer(); err != nil {
 				return nil, 0, err
 			}
@@ -155,10 +180,10 @@ func parseAnswer(body []byte, qtype dnsmessage.Type) ([]netip.Addr, time.Duratio
 			addr = netip.AddrFrom16(r.AAAA).Unmap()
 		}
 		addrs = append(addrs, addr)
-		recordTTL := time.Duration(h.TTL) * time.Second
-		if ttl == 0 || recordTTL < ttl {
-			ttl = recordTTL
-		}
+		addTTL(h.TTL)
+	}
+	if len(addrs) > 0 && ttl == 0 {
+		ttl = noCacheTTL
 	}
 	return addrs, ttl, nil
 }

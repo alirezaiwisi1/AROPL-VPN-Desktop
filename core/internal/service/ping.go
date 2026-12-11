@@ -2,14 +2,18 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/armanlife/arman-vpn-client/core/internal/logx"
 	"github.com/armanlife/arman-vpn-client/core/internal/proxy"
+	"github.com/armanlife/arman-vpn-client/core/internal/serverlist"
 )
 
 const (
@@ -44,6 +48,9 @@ type PingProgress struct {
 // fresh measures every location, as a person asking for it expects; without
 // it a location that was slow lately keeps its last figure (slowPingSkip).
 func (d *Daemon) PingAll(ctx context.Context, codes []string, fresh bool, progress PingProgress) ([]proxy.LocationPing, time.Time, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, time.Time{}, err
+	}
 	if warpOnly(d.config().Network) {
 		return nil, time.Time{}, errPingWarpOnly
 	}
@@ -54,6 +61,9 @@ func (d *Daemon) PingAll(ctx context.Context, codes []string, fresh bool, progre
 			return nil, time.Time{}, err
 		}
 		results, at := d.measureLocations(ctx, token, codes, fresh, progress)
+		if err := ctx.Err(); err != nil {
+			return nil, at, err
+		}
 		return results, at, nil
 	}
 	// A real-delay test wakes a sleeping proxy and keeps it awake.
@@ -62,11 +72,17 @@ func (d *Daemon) PingAll(ctx context.Context, codes []string, fresh bool, progre
 		return nil, time.Time{}, err
 	}
 	defer release()
+	if err := ctx.Err(); err != nil {
+		return nil, time.Time{}, err
+	}
 	token := controller.CurrentToken()
 	if token == "" {
 		return nil, time.Time{}, errPingNeedsProxy
 	}
 	results, at := d.measureLocations(ctx, token, codes, fresh, progress)
+	if err := ctx.Err(); err != nil {
+		return nil, at, err
+	}
 	return results, at, nil
 }
 
@@ -76,8 +92,13 @@ const offPassMargin = 2 * time.Minute
 // offPass returns a pass for measurements while the proxy is off: the kept
 // one while it is valid, else a new one from the account pool.
 func (d *Daemon) offPass(ctx context.Context) (string, error) {
-	d.pingMu.Lock()
+	if !lockPing(ctx, &d.pingMu) {
+		return "", ctx.Err()
+	}
 	defer d.pingMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if p := d.pingPass; p != nil && time.Until(p.ExpiresAt()) > offPassMargin {
 		return p.RawToken, nil
 	}
@@ -92,6 +113,32 @@ func (d *Daemon) offPass(ctx context.Context) (string, error) {
 	}
 	d.pingPass = pass
 	return pass.RawToken, nil
+}
+
+// lockPing waits briefly between TryLock attempts so request cancellation
+// does not leave a ping queued behind another full measurement.
+func lockPing(ctx context.Context, mu *sync.Mutex) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if mu.TryLock() {
+		return true
+	}
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if ctx.Err() != nil {
+			return false
+		}
+		if mu.TryLock() {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-ticker.C:
+		}
+	}
 }
 
 // pingLocations measures targets through the tunnel with token and reports
@@ -110,14 +157,35 @@ const (
 	slowPingSkip = 10 * time.Minute
 )
 
+// pingNetworkKey includes Android's reported change counter, where route
+// identities cannot be read.
+func (d *Daemon) pingNetworkKey() string {
+	way, known := networkNow()
+	return strconv.FormatUint(d.networkChanges.Load(), 10) + "|" + strconv.FormatBool(known) + "|" + way + "|" + strconv.FormatBool(warpActive.Load())
+}
+
 // measureLocations measures the given locations (all when codes is
 // empty) and merges the results into the kept measurement, so testing one
 // tab keeps the other locations' earlier values. The locations that
 // answered fastest last time are taken first, so a list that shows results
 // as they come fills from the top.
 func (d *Daemon) measureLocations(ctx context.Context, token string, codes []string, fresh bool, progress PingProgress) ([]proxy.LocationPing, time.Time) {
-	d.pingMu.Lock()
+	if !lockPing(ctx, &d.pingMu) {
+		return nil, time.Time{}
+	}
 	defer d.pingMu.Unlock()
+	if ctx.Err() != nil {
+		return nil, time.Time{}
+	}
+	return d.measureLocationsLocked(ctx, token, codes, fresh, progress)
+}
+
+// measureLocationsLocked requires pingMu. Automatic selection uses it to
+// recheck the cache after waiting for another ping request to finish.
+func (d *Daemon) measureLocationsLocked(ctx context.Context, token string, codes []string, fresh bool, progress PingProgress) ([]proxy.LocationPing, time.Time) {
+	if ctx.Err() != nil {
+		return nil, time.Time{}
+	}
 	d.mu.Lock()
 	countries := d.countries
 	d.mu.Unlock()
@@ -125,13 +193,16 @@ func (d *Daemon) measureLocations(ctx context.Context, token string, codes []str
 		countries = d.refreshLocations(d.config())
 	}
 	targets := proxy.FilterTargets(proxy.PingTargets(countries), codes)
+	if len(targets) == 0 {
+		d.mu.Lock()
+		at := d.pingedAt
+		d.mu.Unlock()
+		return nil, at
+	}
 	now := time.Now()
 	// The skips belong to one way out: another network, or WARP starting
 	// or stopping to carry the connections, tests every location again.
-	way, _ := networkNow()
-	if warpActive.Load() {
-		way += " via WARP"
-	}
+	way := d.pingNetworkKey()
 	if way != d.pingSkipNetwork {
 		d.pingSkip, d.pingSkipNetwork = nil, way
 	}
@@ -168,6 +239,9 @@ func (d *Daemon) measureLocations(ctx context.Context, token string, codes []str
 	}
 	results := pingLocations(ctx, measure, token, progress.Update)
 	now = time.Now()
+	if ctx.Err() != nil {
+		return nil, now
+	}
 	// None answered: the network does not let the measurement through (a
 	// filtered one, before WARP), which says nothing of the locations; they
 	// are all tested again next time.
@@ -175,6 +249,9 @@ func (d *Daemon) measureLocations(ctx context.Context, token string, codes []str
 	for _, r := range results {
 		if noneAnswered {
 			break
+		}
+		if !r.MeasurementComplete() {
+			continue
 		}
 		code := strings.ToUpper(r.Code)
 		if !r.OK() || r.PingMS > slowPingMS {
@@ -188,7 +265,11 @@ func (d *Daemon) measureLocations(ctx context.Context, token string, codes []str
 	}
 	d.mu.Lock()
 	merged := proxy.MergePings(d.pings, results)
-	d.pings, d.pingedAt = merged, now
+	at := d.pingedAt
+	if len(measure) > 0 {
+		d.pings, d.pingedAt = merged, now
+		at = now
+	}
 	d.mu.Unlock()
 	if len(measure) < len(targets) {
 		// The answer covers every location asked for: the skipped ones with
@@ -210,18 +291,26 @@ func (d *Daemon) measureLocations(ctx context.Context, token string, codes []str
 			}
 		}
 	}
+	if len(codes) == 0 && len(measure) > 0 && !slices.ContainsFunc(results, func(p proxy.LocationPing) bool { return !p.MeasurementComplete() }) {
+		d.mu.Lock()
+		d.fastestPings = append([]proxy.LocationPing(nil), results...)
+		d.fastestPingsAt = now
+		d.fastestNetwork = way
+		d.fastestPassKey = sha256.Sum256([]byte(token))
+		d.mu.Unlock()
+	}
 	reachable := 0
 	for _, r := range results {
-		if r.OK() {
+		if r.OK() && !r.Cached && r.MeasurementComplete() {
 			reachable++
 		}
 	}
-	if reachable > 0 {
-		logx.Info("location latency measured locations=%d reachable=%d fastest=%s ping_ms=%d", len(results), reachable, results[0].Code, results[0].PingMS)
+	if best, ok := proxy.FastestLocation(results); ok {
+		logx.Info("location latency measured locations=%d reachable=%d fastest=%s ping_ms=%d", len(results), reachable, best.Code, best.PingMS)
 	} else {
-		logx.Warn("location latency measured; no location answered locations=%d", len(results))
+		logx.Warn("location latency measured; no complete eligible result locations=%d", len(results))
 	}
-	return results, now
+	return results, at
 }
 
 // lastPings returns the most recent measurement, if any.
@@ -236,9 +325,26 @@ func (d *Daemon) lastPings() ([]proxy.LocationPing, time.Time) {
 // with token. It returns "" (the recommended location) when nothing could
 // be measured.
 func (d *Daemon) resolveFastestCountry(ctx context.Context, token string) string {
-	results, at := d.lastPings()
-	if time.Since(at) > pingReuseAge {
-		results, _ = d.measureLocations(ctx, token, nil, false, PingProgress{})
+	if !lockPing(ctx, &d.pingMu) {
+		return ""
+	}
+	defer d.pingMu.Unlock()
+	d.mu.Lock()
+	results := append([]proxy.LocationPing(nil), d.fastestPings...)
+	at, network := d.fastestPingsAt, d.fastestNetwork
+	passKey := d.fastestPassKey
+	countries := d.countries
+	d.mu.Unlock()
+	currentNetwork := d.pingNetworkKey()
+	if at.IsZero() || time.Since(at) > pingReuseAge || network != currentNetwork || passKey != sha256.Sum256([]byte(token)) || !pingSnapshotMatchesTargets(results, countries) {
+		measurementNetwork := currentNetwork
+		results, _ = d.measureLocationsLocked(ctx, token, nil, false, PingProgress{})
+		if d.pingNetworkKey() != measurementNetwork {
+			return ""
+		}
+	}
+	if d.pingNetworkKey() != currentNetwork {
+		return ""
 	}
 	best, ok := proxy.FastestLocation(results)
 	if !ok {
@@ -247,4 +353,22 @@ func (d *Daemon) resolveFastestCountry(ctx context.Context, token string) string
 	}
 	logx.Info("fastest location selected country_code=%s ping_ms=%d", best.Code, best.PingMS)
 	return best.Code
+}
+
+func pingSnapshotMatchesTargets(results []proxy.LocationPing, countries []serverlist.Country) bool {
+	targets := proxy.PingTargets(countries)
+	if len(results) != len(targets) {
+		return false
+	}
+	byCode := make(map[string]proxy.LocationPing, len(results))
+	for _, result := range results {
+		byCode[strings.ToUpper(result.Code)] = result
+	}
+	for _, target := range targets {
+		result, ok := byCode[strings.ToUpper(target.CountryCode)]
+		if !ok || result.Server != target.Addr {
+			return false
+		}
+	}
+	return true
 }

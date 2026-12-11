@@ -219,7 +219,7 @@ func TestEngineStartsAsleepAndConnectsOnFirstUse(t *testing.T) {
 	}
 	// What the tray and the app mode read to apply system_proxy.mode
 	// "set": a running phase and the listen address.
-	tray := decodeBody[TrayStatus](t, newDashboardClient(t, d).do(http.MethodGet, "/api/status", nil))
+	tray := decodeBody[StatusView](t, newDashboardClient(t, d).do(http.MethodGet, "/api/status", nil))
 	if tray.State.Phase != PhaseRunning || tray.Proxy == nil || tray.Proxy.Listen == "" || tray.Proxy.SleepingSince.IsZero() {
 		t.Fatalf("an asleep proxy counts as running for the system proxy: %+v %+v", tray.State, tray.Proxy)
 	}
@@ -252,6 +252,49 @@ func TestEngineStartsAsleepAndConnectsOnFirstUse(t *testing.T) {
 	if m := f.passes.Load(); m != 1 {
 		t.Fatalf("an awake proxy gets no new pass per connection: %d", m)
 	}
+}
+
+// A later wake after a network change tests the connection again: without
+// a test after the change the core does not count the connection as
+// confirmed (Daemon.Confirmed), and the phone's notification would say
+// "Connecting" with the app closed while it works.
+func TestWakeAfterNetworkChangeTestsAgain(t *testing.T) {
+	old := networkSettle
+	networkSettle = 0 // the fixture's tests fail: no retries while it settles
+	t.Cleanup(func() { networkSettle = old })
+	d, _ := runLazyDaemon(t)
+	view, err := d.StatusView()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lazyEcho(t, view.Proxy.Listen, "first connection"); err != nil {
+		t.Fatal(err)
+	}
+	testedSince := func(at time.Time) func() bool {
+		return func() bool {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			return d.lastTest != nil && !d.lastTest.At.Before(at)
+		}
+	}
+	waitForCondition(t, 5*time.Second, testedSince(time.Time{}))
+	// What reconnectOnNewNetwork does when the new network does not take the
+	// old session: the change, and the session dropped.
+	changed := time.Now()
+	d.mu.Lock()
+	d.networkChangedAt = changed
+	d.mu.Unlock()
+	e := d.currentEngine()
+	e.idle.mu.Lock()
+	controller := e.controller
+	e.controller, e.idle.sleeping = nil, time.Now()
+	e.idle.mu.Unlock()
+	_ = controller.Close()
+
+	if err := lazyEcho(t, view.Proxy.Listen, "after the change"); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 5*time.Second, testedSince(changed))
 }
 
 // The connection test wakes a sleeping proxy.
@@ -309,6 +352,34 @@ func TestFailedWakeWaitsBeforeRetrying(t *testing.T) {
 	}
 }
 
+func TestOfflineWakeDoesNotAcquirePassAndResumesWhenNetworkReturns(t *testing.T) {
+	d, f := runLazyDaemon(t)
+	t.Cleanup(func() { d.NetworkChanged(true) })
+	d.NetworkChanged(false)
+	view, err := d.StatusView()
+	if err != nil || view.Proxy == nil {
+		t.Fatalf("proxy status: %+v, %v", view, err)
+	}
+	if err := lazyEcho(t, view.Proxy.Listen, "offline"); err == nil {
+		t.Fatal("a connection without an underlying network unexpectedly succeeded")
+	}
+	if got := f.passes.Load(); got != 0 {
+		t.Fatalf("Guardian passes acquired while offline = %d, want 0", got)
+	}
+	view, _ = d.StatusView()
+	if view.Proxy.WakeErrorCode != proxy.FailureNoNetwork {
+		t.Fatalf("wake error code = %q, want %q", view.Proxy.WakeErrorCode, proxy.FailureNoNetwork)
+	}
+
+	d.NetworkChanged(true)
+	if err := lazyEcho(t, view.Proxy.Listen, "online"); err != nil {
+		t.Fatalf("connection after network return: %v", err)
+	}
+	if got := f.passes.Load(); got == 0 {
+		t.Fatal("network recovery did not resume pass acquisition")
+	}
+}
+
 // After a failure not known to last, connections wait but a requested
 // test tries again at once.
 func TestTransientWakeFailureLetsTestsRetry(t *testing.T) {
@@ -347,7 +418,7 @@ func TestProxyOffClosesThePortAndOnReopensIt(t *testing.T) {
 		conn.Close()
 		t.Fatal("the proxy's port is still open while off")
 	}
-	tray := decodeBody[TrayStatus](t, newDashboardClient(t, d).do(http.MethodGet, "/api/status", nil))
+	tray := decodeBody[StatusView](t, newDashboardClient(t, d).do(http.MethodGet, "/api/status", nil))
 	if tray.State.Phase != PhaseOff {
 		t.Fatalf("the API reports %q while off", tray.State.Phase)
 	}

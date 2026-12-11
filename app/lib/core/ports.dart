@@ -3,6 +3,15 @@ import 'dart:io';
 /// Ports the user may choose: above the privileged range.
 bool validPort(int port) => port >= 1024 && port <= 65535;
 
+/// Whether [name] is a host name the core takes for network.warp_sni
+/// (evasion.ValidSNI): dot-separated labels of letters, digits and inner
+/// hyphens, at most 253 characters; no scheme, port or space.
+bool validSni(String name) =>
+    name.length <= 253 &&
+    RegExp(
+      r'^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$',
+    ).hasMatch(name);
+
 /// The port of a listen address such as `127.0.0.1:10810`; null without one.
 int? portOf(String listen) {
   final colon = listen.lastIndexOf(':');
